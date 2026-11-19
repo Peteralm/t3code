@@ -1117,6 +1117,9 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   claudeAttachmentBudget: Schema.optional(
     Schema.Struct({ bytesUsed: NonNegativeInt, pagesUsed: NonNegativeInt }),
   ),
+  /** Hash of the session-extras prompt text this Claude conversation recorded on its first
+      request; absent when it recorded none. Claude Code resends that record on every resume. */
+  claudeRecordedPromptHash: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

@@ -71,6 +71,8 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK takes a Node ChildProcess for the CLI.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- prompt hashes are compared synchronously while building query options.
+import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -2227,6 +2229,8 @@ export function makeClaudeQueryOptions(input: {
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   /** The thread's own MCP servers and system prompt text, after T3's. */
   readonly sessionExtras?: ThreadSessionExtras;
+  /** Render the system prompt fresh instead of resending the conversation's recorded one. */
+  readonly promptSnapshotOff?: boolean;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
@@ -2271,6 +2275,9 @@ export function makeClaudeQueryOptions(input: {
     extraArgs["thinking-display"] !== "omitted";
   if (requestThinkingSummaries && extraArgs["thinking-display"] === undefined) {
     extraArgs["thinking-display"] = "summarized";
+  }
+  if (input.promptSnapshotOff === true) {
+    extraArgs["system-prompt-snapshot"] = "off";
   }
   const threadIdentity: ClaudeAgentSdkThreadIdentity = input.resume
     ? { resume: input.nativeThreadId }
@@ -2575,6 +2582,19 @@ export function claudeMcpServersWithExtras(
 
 const claudeExtraMcpServersKey = (extras: ThreadSessionExtras | undefined) =>
   JSON.stringify(extras?.mcpServers ?? []);
+
+/** Identifies a thread's extras prompt text without keeping it; null when there is none. */
+export function claudeExtrasPromptHash(extras: ThreadSessionExtras | undefined): string | null {
+  const text = extras?.appendSystemPrompt ?? "";
+  return text.length === 0 ? null : NodeCrypto.createHash("sha256").update(text).digest("hex");
+}
+
+// The first Claude Code release with `--system-prompt-snapshot`.
+const CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION = "2.1.263";
+
+const claudeTakesPromptSnapshotFlag = (cliVersion: string | null) =>
+  cliVersion !== null &&
+  compareSemverVersions(cliVersion, CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION) >= 0;
 
 function providerSession(input: {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
@@ -5655,6 +5675,8 @@ export interface ClaudeAdapterV2Options {
     ) => Effect.Effect<void>;
   };
   readonly installationGate?: ProviderInstallationGate.ProviderInstallationGate["Service"];
+  /** The Claude Code version the provider check last read; null before it reads one. */
+  readonly cliVersion?: Effect.Effect<string | null>;
 }
 
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
@@ -6047,6 +6069,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // The title T3 last applied to each native session, so a turn renames it only when the
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
+        // The extras prompt hash each native session recorded at its first request (null: none).
+        const recordedPromptHashes = new Map<string, string | null>();
         const goalCheckedTurns = new Set<string>();
         // Background subagents can finish after root settlement; retain their registry for wake evidence and hydration.
         const sessionSubagentsByTaskId = yield* Ref.make(new Map<string, ActiveClaudeSubagent>());
@@ -6346,13 +6370,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const budget = pdfBudgets.get(nativeThreadId);
           const hasAppliedTitle = appliedSessionTitles.has(nativeThreadId);
           const recordedTitle = providerThread.nativeMetadata?.title;
-          if (budget === undefined && !hasAppliedTitle && recordedTitle === undefined) {
+          const hasRecordedPrompt = recordedPromptHashes.has(nativeThreadId);
+          if (
+            budget === undefined &&
+            !hasAppliedTitle &&
+            recordedTitle === undefined &&
+            !hasRecordedPrompt
+          ) {
             return providerThread;
           }
+          const { claudeRecordedPromptHash: _previousPromptHash, ...persistedMetadata } =
+            providerThread.nativeMetadata ?? {};
+          const recordedPromptHash = hasRecordedPrompt
+            ? recordedPromptHashes.get(nativeThreadId)
+            : providerThread.nativeMetadata?.claudeRecordedPromptHash;
           return {
             ...providerThread,
             nativeMetadata: {
-              ...providerThread.nativeMetadata,
+              ...persistedMetadata,
+              ...(recordedPromptHash === undefined || recordedPromptHash === null
+                ? {}
+                : { claudeRecordedPromptHash: recordedPromptHash }),
               ...(budget === undefined
                 ? {}
                 : {
@@ -13091,6 +13129,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+          const currentPromptHash = claudeExtrasPromptHash(turnInput.sessionExtras);
+          // A new session records this start's prompt; a resumed one resends what it recorded.
+          const recordedPromptHash = !shouldResume
+            ? currentPromptHash
+            : recordedPromptHashes.has(nativeThreadId)
+              ? (recordedPromptHashes.get(nativeThreadId) ?? null)
+              : (turnInput.providerThread.nativeMetadata?.claudeRecordedPromptHash ?? null);
+          // Claude Code resends a conversation's recorded prompt on every resume, ignoring the text
+          // this start passes. `--system-prompt-snapshot off` renders it fresh but never replaces
+          // the record, so every start needs it while the prompt differs, and no start otherwise.
+          const promptChanged = recordedPromptHash !== currentPromptHash;
+          const promptSnapshotOff =
+            promptChanged &&
+            claudeTakesPromptSnapshotFlag(
+              adapterOptions.cliVersion === undefined ? null : yield* adapterOptions.cliVersion,
+            );
+          if (promptChanged && !promptSnapshotOff) {
+            yield* Effect.logWarning(
+              "orchestration-v2.claude-prompt-snapshot-unsupported: this Claude Code cannot render a changed system prompt; the thread keeps its first one.",
+              { threadId: turnInput.threadId },
+            );
+          }
           const closed = yield* Deferred.make<void, never>();
           const queryOptions = makeClaudeQueryOptions({
             modelSelection: turnInput.modelSelection,
@@ -13126,6 +13186,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(turnInput.sessionExtras === undefined
               ? {}
               : { sessionExtras: turnInput.sessionExtras }),
+            ...(promptSnapshotOff ? { promptSnapshotOff } : {}),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
@@ -13185,6 +13246,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // title, so the last applied one stays authoritative until a turn compares again.
           if (!shouldResume) {
             appliedSessionTitles.set(nativeThreadId, turnInput.appThread.title);
+            recordedPromptHashes.set(nativeThreadId, currentPromptHash);
           }
           yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
             status: "active",
@@ -14816,6 +14878,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // usage even at an earlier fork point; this is conservative.
               const claudeAttachmentBudget =
                 forkInput.sourceProviderThread.nativeMetadata?.claudeAttachmentBudget;
+              // The fork copies the source transcript, and with it the recorded prompt.
+              const claudeRecordedPromptHash =
+                recordedPromptHashes.get(
+                  forkInput.sourceProviderThread.nativeThreadRef?.nativeId ?? "",
+                ) ??
+                forkInput.sourceProviderThread.nativeMetadata?.claudeRecordedPromptHash ??
+                undefined;
               return makeProviderThread({
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,
@@ -14829,7 +14898,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? {}
                     : { providerTurnId: forkInput.providerTurnId }),
                 },
-                ...(forked.headMessageId === undefined && claudeAttachmentBudget === undefined
+                ...(forked.headMessageId === undefined &&
+                claudeAttachmentBudget === undefined &&
+                claudeRecordedPromptHash === undefined
                   ? {}
                   : {
                       nativeMetadata: {
@@ -14837,6 +14908,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           ? {}
                           : { forkHeadMessageId: forked.headMessageId }),
                         ...(claudeAttachmentBudget === undefined ? {} : { claudeAttachmentBudget }),
+                        ...(claudeRecordedPromptHash === undefined
+                          ? {}
+                          : { claudeRecordedPromptHash }),
                       },
                     }),
                 now,
@@ -14889,7 +14963,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterV2Options,
-      "scopedLimitNames" | "onUsageLimits" | "onSessionInit" | "modelCatalog" | "routeModelCatalog"
+      | "scopedLimitNames"
+      | "onUsageLimits"
+      | "onSessionInit"
+      | "modelCatalog"
+      | "routeModelCatalog"
+      | "cliVersion"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;

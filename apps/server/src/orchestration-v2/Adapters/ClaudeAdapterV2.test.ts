@@ -3580,6 +3580,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
+    readonly cliVersion?: ClaudeAdapterV2.ClaudeAdapterV2Options["cliVersion"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3650,6 +3651,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
+        ...(options?.cliVersion ? { cliVersion: options.cliVersion } : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -4067,6 +4069,177 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* finishTurn(harness, 2);
       }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
     );
+
+    describe("a changed prompt and the one the conversation recorded", () => {
+      const snapshotFlag = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+        options?.extraArgs?.["system-prompt-snapshot"];
+      const latestProviderThread = (harness: ExtrasHarness) =>
+        harness.events.findLast(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_thread.updated" }
+          > => event.type === "provider_thread.updated",
+        )!.providerThread;
+      // Each start runs in a new provider session, as after an idle release or a T3 restart.
+      const startInNewProcess = Effect.fnUntraced(function* (
+        harness: ExtrasHarness,
+        ordinal: number,
+        sessionExtras: ProviderAdapter.ProviderAdapterV2TurnInput["sessionExtras"],
+      ) {
+        const runtime = yield* harness.adapter.openSession({
+          threadId: harness.threadId,
+          providerSessionId: ProviderSessionId.make(`provider-session-prompt-${ordinal}`),
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        });
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              harness.events.push(event);
+              if (event.type === "turn.terminal") {
+                yield* Queue.offer(harness.terminalReceipts, event);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* runtime.resumeThread({
+          providerThread: latestProviderThread(harness),
+        });
+        yield* runtime.startTurn({
+          ...makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(`attempt-prompt-${ordinal}`),
+            providerTurnOrdinal: ordinal,
+            text: "Hi",
+            attachments: [],
+            nativeThreadHasTurns: true,
+          }),
+          ...(sessionExtras === undefined ? {} : { sessionExtras }),
+        });
+        yield* finishTurn(harness, ordinal);
+      });
+
+      it.effect("renders it fresh on every start while they differ, and only then", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(harness, 1, extrasA);
+          yield* finishTurn(harness, 1);
+          assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[0]));
+          const recorded = ClaudeAdapterV2.claudeExtrasPromptHash(extrasA);
+          assert.equal(
+            latestProviderThread(harness).nativeMetadata?.claudeRecordedPromptHash,
+            recorded,
+          );
+          assert.notInclude(JSON.stringify(harness.events), extrasA.appendSystemPrompt);
+
+          // Same prompt: the recorded one is right, so the snapshot stays.
+          yield* startInNewProcess(harness, 2, extrasA);
+          assert.lengthOf(harness.openedOptionsHistory, 2);
+          assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[1]));
+
+          // Changed prompt: every start renders it fresh, because that never replaces the record.
+          yield* startInNewProcess(harness, 3, extrasB);
+          assert.equal(snapshotFlag(harness.openedOptionsHistory[2]), "off");
+          assert.isTrue(
+            appendText(harness.openedOptionsHistory[2]).endsWith(extrasB.appendSystemPrompt),
+          );
+          yield* startInNewProcess(harness, 4, extrasB);
+          assert.equal(snapshotFlag(harness.openedOptionsHistory[3]), "off");
+          assert.equal(
+            latestProviderThread(harness).nativeMetadata?.claudeRecordedPromptHash,
+            recorded,
+          );
+
+          // Back to the recorded text: the snapshot is right again.
+          yield* startInNewProcess(harness, 5, extrasA);
+          assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[4]));
+
+          // Cleared extras differ from a recorded prompt too.
+          yield* startInNewProcess(harness, 6, undefined);
+          assert.equal(snapshotFlag(harness.openedOptionsHistory[5]), "off");
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("changes nothing when the same extras are sent again", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(harness, 1, extrasA);
+          yield* finishTurn(harness, 1);
+          const resent = structuredClone(extrasA);
+          yield* harness.runtime.applySessionExtras!({
+            providerThread: harness.providerThread,
+            sessionExtras: resent,
+          });
+          yield* startTurn(harness, 2, resent);
+          yield* finishTurn(harness, 2);
+          assert.lengthOf(harness.openedOptionsHistory, 1);
+          assert.deepEqual(harness.mcpServerSets, []);
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("keeps a thread without extras on its snapshot", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(harness, 1, undefined);
+          yield* finishTurn(harness, 1);
+          yield* startInNewProcess(harness, 2, undefined);
+          assert.deepEqual(harness.openedOptionsHistory.map(snapshotFlag), [undefined, undefined]);
+          assert.isUndefined(
+            latestProviderThread(harness).nativeMetadata?.claudeRecordedPromptHash,
+          );
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("gives a fork the prompt its source recorded", () =>
+        Effect.gen(function* () {
+          const source = yield* makeWakeHarnessWithOptions({
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(source, 1, extrasA);
+          yield* finishTurn(source, 1);
+          // Forked after a restart, so only the persisted record carries over.
+          const target = yield* makeWakeHarnessWithOptions({
+            forkSession: () => Effect.succeed({ sessionId: "forked-native-session" }),
+          });
+          const forked = yield* target.runtime.forkThread({
+            sourceProviderThread: latestProviderThread(source),
+            targetThreadId: target.threadId,
+          });
+          assert.equal(
+            forked.nativeMetadata?.claudeRecordedPromptHash,
+            ClaudeAdapterV2.claudeExtrasPromptHash(extrasA),
+          );
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("leaves the flag out for a Claude Code that does not know it", () =>
+        Effect.gen(function* () {
+          for (const cliVersion of [Effect.succeed("2.1.262"), Effect.succeed(null)]) {
+            const harness = yield* makeWakeHarnessWithOptions({
+              freshQueueOnReopen: true,
+              cliVersion,
+            });
+            yield* startTurn(harness, 1, extrasA);
+            yield* finishTurn(harness, 1);
+            yield* startInNewProcess(harness, 2, extrasB);
+            assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[1]));
+          }
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+    });
   });
 
   describe("ClaudeAdapterV2 session title sync", () => {
