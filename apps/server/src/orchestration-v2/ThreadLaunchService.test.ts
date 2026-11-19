@@ -71,6 +71,8 @@ import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ThreadSessionExtrasMemory from "./testkit/ThreadSessionExtrasMemory.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
@@ -248,12 +250,14 @@ function makeHarness(options: HarnessOptions = {}) {
       }),
   );
   const layerLaunch = ThreadLaunch.layer.pipe(
+    Layer.provide(ThreadSessionExtrasMemory.layer),
     Layer.provide(
       Layer.mergeAll(
         layerExternalServices,
         layerThreadManagement,
         layerReceipts,
         layerOrchestrator,
+        layerRegistry,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
           ? Layer.empty
@@ -300,6 +304,8 @@ function makeHarness(options: HarnessOptions = {}) {
   return {
     layer: Layer.mergeAll(
       layerLaunch,
+      // The launch layer's own store: the same layer reference builds one instance.
+      ThreadSessionExtrasMemory.layer,
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
@@ -3377,4 +3383,182 @@ it.effect("replays an accepted send after the project disables the instance", ()
       assert.fail(`expected ThreadManagementProviderInstanceDisabledError, got ${fresh._tag}`);
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
+});
+
+const SESSION_EXTRAS_TOKEN = "Bearer session-extras-secret-7f3a";
+const sessionExtras = {
+  mcpServers: [
+    {
+      name: "openbot",
+      type: "http" as const,
+      url: "http://127.0.0.1:4310/mcp",
+      headers: { Authorization: SESSION_EXTRAS_TOKEN },
+    },
+  ],
+  appendSystemPrompt: "End every reply with the word PINEAPPLE.",
+};
+
+/** Every row of every table, so a test can prove a value never reached the database. */
+const databaseText = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const tables = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table'
+  `;
+  const rows = yield* Effect.forEach(tables, ({ name }) =>
+    sql.unsafe<Record<string, unknown>>(`SELECT * FROM "${name.replaceAll('"', '""')}"`),
+  );
+  return JSON.stringify(rows);
+});
+
+it.effect("launches a Claude thread with session extras and records only that it has them", () => {
+  const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const store = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const commandId = CommandId.make("command:launch:session-extras");
+    const input = {
+      ...launchInput({
+        command: commandId,
+        thread: "thread:launch:session-extras",
+        message: "Call the tool",
+      }),
+      modelSelection: claudeModelSelection,
+      sessionExtras,
+    };
+    const launched = yield* launches.launch(input);
+
+    assert.isTrue(launched.projection.thread.sessionExtrasSet);
+    assert.deepEqual(yield* store.read(launched.threadId), Option.some(sessionExtras));
+    // Recorded before the first run is prepared, so its provider process opens with them.
+    assert.equal(launched.projection.runs[0]?.status, "preparing");
+    const effects = yield* outbox.listByCommandId(CommandId.make(`${commandId}:session-extras`));
+    assert.deepEqual(
+      effects.map((effect) => effect.request.type),
+      ["provider-session.apply-session-extras"],
+    );
+
+    const stored = yield* databaseText;
+    assert.include(stored, "Call the tool");
+    assert.notInclude(stored, SESSION_EXTRAS_TOKEN);
+    assert.notInclude(stored, "127.0.0.1:4310");
+    assert.notInclude(stored, "PINEAPPLE");
+
+    // A launch retry replays without undoing the extras a later command set.
+    yield* ThreadSessionExtras.dispatchSet({
+      type: "thread.session-extras.set",
+      commandId: CommandId.make("command:launch:session-extras:later"),
+      threadId: launched.threadId,
+      sessionExtras: { appendSystemPrompt: "Later prompt." },
+    });
+    yield* launches.launch(input);
+    assert.deepEqual(
+      yield* store.read(launched.threadId),
+      Option.some({ appendSystemPrompt: "Later prompt." }),
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("refuses session extras for a provider that cannot take them, before any thread", () => {
+  const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const store = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+    const threadId = ThreadId.make("thread:launch:session-extras-codex");
+    const refused = yield* launches
+      .launch({
+        ...launchInput({ command: "command:launch:session-extras-codex", thread: threadId }),
+        sessionExtras,
+      })
+      .pipe(Effect.flip);
+    assert.equal(refused._tag, "ThreadSessionExtrasUnsupportedError");
+    assert.equal(
+      refused.message,
+      "Session extras are supported only for Claude threads; provider codex cannot take them.",
+    );
+    assert.isNull(yield* threads.getThreadShell(threadId));
+    assert.isTrue(Option.isNone(yield* store.read(threadId)));
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("sets, clears and deletes a thread's session extras through orchestration", () => {
+  const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const store = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const claude = yield* launches.launch({
+      ...launchInput({ command: "command:extras:claude", thread: "thread:extras:claude" }),
+      modelSelection: claudeModelSelection,
+    });
+    assert.isUndefined(claude.projection.thread.sessionExtrasSet);
+    const updatedAt = claude.projection.thread.updatedAt;
+
+    const set = {
+      type: "thread.session-extras.set" as const,
+      commandId: CommandId.make("command:extras:set"),
+      threadId: claude.threadId,
+      sessionExtras,
+    };
+    yield* ThreadSessionExtras.dispatchSet(set);
+    let projection = yield* threads.getThreadProjection(claude.threadId);
+    assert.isTrue(projection.thread.sessionExtrasSet);
+    // Not activity: the thread keeps its place in lists.
+    assert.deepEqual(projection.thread.updatedAt, updatedAt);
+    assert.deepEqual(yield* store.read(claude.threadId), Option.some(sessionExtras));
+
+    // A retry of the first set replays its receipt and leaves the later clear alone.
+    yield* ThreadSessionExtras.dispatchSet({
+      ...set,
+      commandId: CommandId.make("command:extras:clear"),
+      sessionExtras: {},
+    });
+    const replayed = yield* ThreadSessionExtras.dispatchSet(set);
+    assert.isTrue(replayed.replayed);
+    projection = yield* threads.getThreadProjection(claude.threadId);
+    assert.isUndefined(projection.thread.sessionExtrasSet);
+    assert.isTrue(Option.isNone(yield* store.read(claude.threadId)));
+
+    // A non-Claude thread can clear, but a set is refused and stores nothing.
+    const codex = yield* launches.launch(
+      launchInput({ command: "command:extras:codex", thread: "thread:extras:codex" }),
+    );
+    yield* ThreadSessionExtras.dispatchSet({
+      ...set,
+      commandId: CommandId.make("command:extras:codex-clear"),
+      threadId: codex.threadId,
+      sessionExtras: {},
+    });
+    const refused = yield* ThreadSessionExtras.dispatchSet({
+      ...set,
+      commandId: CommandId.make("command:extras:codex-set"),
+      threadId: codex.threadId,
+    }).pipe(Effect.flip);
+    assert.include(
+      JSON.stringify(refused),
+      "Session extras are supported only for Claude threads; provider codex cannot take them.",
+    );
+    assert.isTrue(Option.isNone(yield* store.read(codex.threadId)));
+    assert.isUndefined(
+      (yield* threads.getThreadProjection(codex.threadId)).thread.sessionExtrasSet,
+    );
+
+    // Deleting the thread queues the removal of its stored extras.
+    yield* ThreadSessionExtras.dispatchSet({
+      ...set,
+      commandId: CommandId.make("command:extras:set-again"),
+    });
+    yield* threads.dispatch({
+      type: "thread.delete",
+      commandId: CommandId.make("command:extras:delete"),
+      threadId: claude.threadId,
+    });
+    const deletion = yield* outbox.listByCommandId(CommandId.make("command:extras:delete"));
+    assert.include(
+      deletion.map((effect) => effect.request.type),
+      "session-extras.cleanup",
+    );
+  }).pipe(Effect.provide(harness.layer));
 });

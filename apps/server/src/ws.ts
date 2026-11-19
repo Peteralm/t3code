@@ -122,6 +122,7 @@ import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadSessionExtras from "./orchestration-v2/ThreadSessionExtras.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
@@ -1447,6 +1448,7 @@ export const layerWsRpc = (
         | ServerConfig.ServerConfig
         | ServerSettings.ServerSettingsService
         | DocumentText.DocumentText
+        | ThreadSessionExtras.ThreadSessionExtrasStore
       >();
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -1902,6 +1904,7 @@ export const layerWsRpc = (
           shellOlderSettled: true,
           threadResumeCompletionMarker: true,
           threadSnapshotPagination: true,
+          threadSessionExtras: true,
           threadFind: true,
           threadFindProgressive: true,
           secretProviderSettings: true,
@@ -2220,6 +2223,9 @@ export const layerWsRpc = (
                                     : { context: input.initialMessage.context }),
                                 },
                               }),
+                          ...(input.sessionExtras === undefined
+                            ? {}
+                            : { sessionExtras: input.sessionExtras }),
                           createdBy: "user",
                           creationSource: input.creationSource ?? "web",
                         }),
@@ -2273,6 +2279,13 @@ export const layerWsRpc = (
                         cause,
                       }),
                     ThreadManagementProviderInstanceDisabledError: (cause) =>
+                      new OrchestrationV2ThreadLaunchError({
+                        commandId: input.commandId,
+                        projectId: input.projectId,
+                        message: cause.message,
+                        cause,
+                      }),
+                    ThreadSessionExtrasUnsupportedError: (cause) =>
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,

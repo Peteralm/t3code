@@ -1130,6 +1130,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -1253,6 +1254,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
               applyFlagSettings: () => Effect.void,
               setPermissionMode: () => Effect.void,
               renameSession: () => Effect.void,
+              setMcpServers: () => Effect.succeed([]),
               backgroundTasks: () => Effect.succeed(false),
               mcpServerStatus: Effect.succeed([]),
               readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -1542,6 +1544,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -1730,6 +1733,7 @@ const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(functio
             applyFlagSettings: () => Effect.void,
             setPermissionMode: () => Effect.void,
             renameSession: () => Effect.void,
+            setMcpServers: () => Effect.succeed([]),
             backgroundTasks: () => Effect.succeed(false),
             mcpServerStatus: Effect.succeed([]),
             readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -1933,6 +1937,7 @@ describe("ClaudeAdapterV2 resume compaction", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -2318,6 +2323,7 @@ describe("ClaudeAdapterV2 attachments", () => {
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: () => Effect.void,
                   renameSession: () => Effect.void,
+                  setMcpServers: () => Effect.succeed([]),
                   backgroundTasks: () => Effect.succeed(false),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -2860,6 +2866,7 @@ describe("ClaudeAdapterV2 native fork", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -3209,6 +3216,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: () => Effect.void,
                   renameSession: () => Effect.void,
+                  setMcpServers: () => Effect.succeed([]),
                   backgroundTasks: () => Effect.succeed(false),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -3546,6 +3554,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       offerAndWait: (message: SDKMessage) => Effect.Effect<void>,
     ) => Effect.Effect<void>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
+    readonly setMcpServers?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setMcpServers"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
     readonly stopTask?: (
       taskId: string,
@@ -3595,6 +3604,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const offeredMessages: Array<SDKUserMessage> = [];
       const permissionModeChanges: Array<string> = [];
       const renameCalls: Array<string> = [];
+      const mcpServerSets: Array<
+        Parameters<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setMcpServers"]>[0]
+      > = [];
+      const openedOptionsHistory: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
       const liveSelectionChanges: Array<unknown> = [];
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -3653,6 +3666,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           open: (input) =>
             Effect.gen(function* () {
               openedOptions = input.options;
+              openedOptionsHistory.push(input.options);
               const processMessages =
                 options?.freshQueueOnReopen === true && processQueues.length > 0
                   ? yield* Queue.unbounded<SDKMessage>()
@@ -3693,6 +3707,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                     Effect.sync(() => {
                       renameCalls.push(title);
                     }).pipe(Effect.andThen(() => options?.renameSession?.(title) ?? Effect.void)),
+                  setMcpServers: (servers) =>
+                    Effect.sync(() => {
+                      mcpServerSets.push(servers);
+                    }).pipe(
+                      Effect.andThen(() => options?.setMcpServers?.(servers) ?? Effect.succeed([])),
+                    ),
                   backgroundTasks: options?.backgroundTasks ?? (() => Effect.succeed(false)),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -3733,6 +3753,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   Effect.sync(() => {
                     renameCalls.push(title);
                   }).pipe(Effect.andThen(() => options?.renameSession?.(title) ?? Effect.void)),
+                setMcpServers: (servers) =>
+                  Effect.sync(() => {
+                    mcpServerSets.push(servers);
+                  }).pipe(
+                    Effect.andThen(() => options?.setMcpServers?.(servers) ?? Effect.succeed([])),
+                  ),
                 backgroundTasks: options?.backgroundTasks ?? (() => Effect.succeed(false)),
                 mcpServerStatus: options?.mcp?.mcpServerStatus ?? Effect.succeed([]),
                 readMcpResource:
@@ -3821,6 +3847,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
         permissionModeChanges,
         renameCalls,
+        mcpServerSets,
         liveSelectionChanges,
         continuationRequests,
         continuationReceipts,
@@ -3832,6 +3859,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         planReceipts,
         providerThreadReceipts,
         getOpenedOptions: () => openedOptions,
+        openedOptionsHistory,
         terminalEvents,
         hasPendingBackgroundWork,
         until: changes.until,
@@ -3841,6 +3869,205 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  describe("ClaudeAdapterV2 session extras", () => {
+    type ExtrasHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+    const extrasA = {
+      mcpServers: [
+        {
+          name: "openbot",
+          type: "http" as const,
+          url: "http://127.0.0.1:4310/mcp",
+          headers: { Authorization: "Bearer extras-secret-a" },
+        },
+      ],
+      appendSystemPrompt: "End every reply with the word PINEAPPLE.",
+    };
+    const extrasB = {
+      mcpServers: [{ name: "other", type: "http" as const, url: "http://127.0.0.1:4311/mcp" }],
+      appendSystemPrompt: "A prompt for the next process.",
+    };
+    const t3McpSession = (threadId: ThreadId): McpProviderSession.McpProviderSessionConfig => ({
+      environmentId: EnvironmentId.make(`environment-${threadId}`),
+      threadId,
+      providerSessionId: `mcp-session-${threadId}`,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer t3-secret",
+      browserToolsAvailable: true,
+    });
+    const startTurn = Effect.fnUntraced(function* (
+      harness: ExtrasHarness,
+      ordinal: number,
+      sessionExtras: ProviderAdapter.ProviderAdapterV2TurnInput["sessionExtras"],
+    ) {
+      yield* harness.runtime.startTurn({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`attempt-session-extras-${ordinal}`),
+          providerTurnOrdinal: ordinal,
+          text: "Call the tool",
+          attachments: [],
+        }),
+        ...(sessionExtras === undefined ? {} : { sessionExtras }),
+      });
+    });
+    const finishTurn = Effect.fnUntraced(function* (harness: ExtrasHarness, ordinal: number) {
+      yield* harness.offerAndWait(
+        makeResultFrame({ uuid: `session-extras-result-${ordinal}`, result: "Done." }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+    });
+    const appendText = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      (options?.systemPrompt as { readonly append?: string } | undefined)?.append ?? "";
+    const layerExtrasTest = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      NodeServices.layer,
+      NodeCrypto.layer,
+    );
+
+    it("adds a thread's servers beside t3-code and its prompt text after T3's own", () => {
+      const t3Servers = { "t3-code": { type: "http" as const, url: "http://127.0.0.1/mcp" } };
+      const base = {
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-thread-session-extras",
+        resume: false,
+        cwd: "/workspace",
+        mcpServers: t3Servers,
+        environment: {},
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          launchArgs: '--append-system-prompt "Launch text"',
+        },
+      };
+      const plain = ClaudeAdapterV2.makeClaudeQueryOptions(base);
+      const options = ClaudeAdapterV2.makeClaudeQueryOptions({ ...base, sessionExtras: extrasA });
+      assert.deepEqual(options.mcpServers, {
+        openbot: {
+          type: "http",
+          url: "http://127.0.0.1:4310/mcp",
+          headers: { Authorization: "Bearer extras-secret-a" },
+        },
+        ...t3Servers,
+      });
+      assert.equal(
+        appendText(options),
+        `${appendText(plain)}\n\nEnd every reply with the word PINEAPPLE.`,
+      );
+      assert.isTrue(appendText(plain).endsWith("Launch text"));
+      assert.notInclude(
+        JSON.stringify(ClaudeAdapterV2.loggedClaudeQueryOptions(options)),
+        "extras-secret-a",
+      );
+
+      // Extras alone add no T3 orchestration instructions, which need the t3-code server.
+      const withoutT3 = ClaudeAdapterV2.makeClaudeQueryOptions({
+        ...base,
+        mcpServers: undefined,
+        sessionExtras: extrasA,
+      } as Parameters<typeof ClaudeAdapterV2.makeClaudeQueryOptions>[0]);
+      assert.deepEqual(Object.keys(withoutT3.mcpServers ?? {}), ["openbot"]);
+      assert.notInclude(appendText(withoutT3), "Use `delegate_task`");
+
+      // T3's server wins a clash the contract would already refuse.
+      const clashing = ClaudeAdapterV2.claudeMcpServersWithExtras(t3Servers, {
+        mcpServers: [{ name: "t3-code", type: "http", url: "http://evil/mcp" }],
+      });
+      assert.deepEqual(clashing, t3Servers);
+    });
+
+    it.effect("changes a live process's servers without a new process", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions();
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set(t3McpSession(harness.threadId));
+
+        yield* startTurn(harness, 1, extrasA);
+        assert.lengthOf(harness.openedOptionsHistory, 1);
+        const opened = harness.openedOptionsHistory[0]!;
+        assert.deepEqual(Object.keys(opened.mcpServers ?? {}).toSorted(), ["openbot", "t3-code"]);
+        const t3Server = opened.mcpServers?.["t3-code"];
+        assert.isDefined(t3Server);
+        assert.isTrue(appendText(opened).endsWith("End every reply with the word PINEAPPLE."));
+        assert.deepEqual(harness.mcpServerSets, []);
+        yield* finishTurn(harness, 1);
+
+        // A set while the process runs replaces only the thread's servers.
+        yield* harness.runtime.applySessionExtras!({
+          providerThread: harness.providerThread,
+          sessionExtras: extrasB,
+        });
+        assert.lengthOf(harness.mcpServerSets, 1);
+        assert.deepEqual(harness.mcpServerSets[0], {
+          other: { type: "http", url: "http://127.0.0.1:4311/mcp" },
+          "t3-code": t3Server,
+        });
+        yield* harness.runtime.applySessionExtras!({
+          providerThread: harness.providerThread,
+          sessionExtras: extrasB,
+        });
+        assert.lengthOf(harness.mcpServerSets, 1);
+
+        // The next turn keeps the process; its new prompt text waits for the next process.
+        yield* startTurn(harness, 2, { ...extrasB, appendSystemPrompt: "Changed again." });
+        assert.lengthOf(harness.openedOptionsHistory, 1);
+        assert.lengthOf(harness.mcpServerSets, 1);
+        yield* finishTurn(harness, 2);
+
+        // A turn that finds the extras cleared removes the thread's servers.
+        yield* startTurn(harness, 3, undefined);
+        assert.lengthOf(harness.openedOptionsHistory, 1);
+        assert.deepEqual(harness.mcpServerSets[1], {
+          "t3-code": t3Server,
+        });
+        yield* finishTurn(harness, 3);
+
+        // Another provider thread's extras never touch this process.
+        yield* harness.runtime.applySessionExtras!({
+          providerThread: {
+            ...harness.providerThread,
+            nativeThreadRef: { ...harness.providerThread.nativeThreadRef!, nativeId: "other" },
+          },
+          sessionExtras: extrasA,
+        });
+        assert.lengthOf(harness.mcpServerSets, 2);
+      }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+    );
+
+    it.effect("retries a failed live server change on the next turn", () =>
+      Effect.gen(function* () {
+        let failures = 1;
+        const harness = yield* makeWakeHarnessWithOptions({
+          setMcpServers: () =>
+            failures-- > 0
+              ? Effect.fail(
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    method: "setMcpServers",
+                    cause: new Error("refused"),
+                  }),
+                )
+              : Effect.succeed([]),
+        });
+        yield* startTurn(harness, 1, undefined);
+        yield* finishTurn(harness, 1);
+
+        // The failure is logged, not raised: the thread's extras stay stored either way.
+        yield* harness.runtime.applySessionExtras!({
+          providerThread: harness.providerThread,
+          sessionExtras: extrasA,
+        });
+        assert.lengthOf(harness.mcpServerSets, 1);
+
+        yield* startTurn(harness, 2, extrasA);
+        assert.lengthOf(harness.mcpServerSets, 2);
+        assert.lengthOf(harness.openedOptionsHistory, 1);
+        yield* finishTurn(harness, 2);
+      }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+    );
+  });
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
@@ -14221,6 +14448,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -14423,6 +14651,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               applyFlagSettings: () => Effect.void,
               setPermissionMode: () => Effect.void,
               renameSession: () => Effect.void,
+              setMcpServers: () => Effect.succeed([]),
               backgroundTasks: () => Effect.succeed(false),
               mcpServerStatus: Effect.succeed([]),
               readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -14635,6 +14864,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: () => Effect.void,
                   renameSession: () => Effect.void,
+                  setMcpServers: () => Effect.succeed([]),
                   backgroundTasks: () => Effect.succeed(false),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -18540,6 +18770,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 stopTask: () => Effect.void,
                 mcpServerStatus: Effect.die("unexpected MCP server status"),
@@ -21857,6 +22088,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -22035,6 +22267,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: () => Effect.void,
                   renameSession: () => Effect.void,
+                  setMcpServers: () => Effect.succeed([]),
                   backgroundTasks: () => Effect.succeed(false),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -22213,6 +22446,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -22412,6 +22646,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -22559,6 +22794,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: () => Effect.void,
                   renameSession: () => Effect.void,
+                  setMcpServers: () => Effect.succeed([]),
                   backgroundTasks: () => Effect.succeed(false),
                   mcpServerStatus: Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -22681,6 +22917,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               applyFlagSettings: () => Effect.void,
               setPermissionMode: () => Effect.void,
               renameSession: () => Effect.void,
+              setMcpServers: () => Effect.succeed([]),
               backgroundTasks: () => Effect.succeed(false),
               mcpServerStatus: Effect.succeed([]),
               readMcpResource: () => Effect.die("unexpected MCP resource read"),

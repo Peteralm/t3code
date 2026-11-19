@@ -1,1 +1,27 @@
 @AGENTS.md
+
+## Recipes
+
+Windows, from the repo root (or a worktree under `.worktrees\`). Commands that start with
+`./node_modules/.bin/vp` run in Git Bash; `vp` is not on PATH.
+
+- Install dependencies: `npx -y -p vite-plus@1.4.0 vp i`
+- Typecheck one package: `cd apps/server && ../../node_modules/.bin/vp run typecheck` (same for
+  `packages/contracts`, `packages/client-runtime`, `packages/provider-core`, `apps/web`).
+- Tests for some files: `cd apps/server && ../../node_modules/.bin/vp test run src/path/a.test.ts src/path/b.test.ts`
+- Whole server suite (about 20 min): `cd apps/server && ../../node_modules/.bin/vp test run`.
+  Known failures on Windows that also fail without the fork's changes: ThreadLaunchService
+  "launches from stable / upstream/release ...", GuestShareService "serves an image on the host
+  only when ...".
+- Format and lint the changed files:
+  `./node_modules/.bin/vp fmt <files>` then `./node_modules/.bin/vp lint --report-unused-disable-directives <files>`
+- Windows installer, without installing it: `./node_modules/.bin/vp run dist:desktop:win`
+  (needs cargo, MSVC and python on PATH; the `.exe` lands in `release/`).
+- Isolated test server, never against `~/.t3`:
+  `node apps/server/src/bin.ts serve --base-dir <throwaway-home> --port <free-port> <workspace-dir>`
+  The server reads providers from `<throwaway-home>/userdata/settings.json`. A bearer token for its
+  HTTP and WebSocket API comes from
+  `node apps/server/src/bin.ts auth session issue --token-only --label test --base-dir <throwaway-home>`.
+  A WebSocket client first trades the token for a ticket (`POST /api/auth/websocket-ticket`) and
+  connects to `/ws?wsTicket=<ticket>&orchestrationProtocol=2`.
+  Stop it by its PID only, and delete the throwaway home afterwards when it holds a key.

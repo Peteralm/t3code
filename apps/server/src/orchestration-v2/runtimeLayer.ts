@@ -55,6 +55,7 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -151,9 +152,13 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
   Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
 );
 
+// One instance: its per-thread lock orders every replacement of a thread's extras.
+const layerThreadSessionExtrasProvided = ThreadSessionExtras.layer;
+
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerThreadSessionExtrasProvided,
       McpAppModelContext.layer,
       PreviewAgentActivity.layer,
       layerCheckpointServiceProvided,
@@ -189,6 +194,7 @@ const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer
       McpAppModelContext.layer,
       ProjectionStore.layer,
       layerProviderSessionManagerProvided,
+      layerThreadSessionExtrasProvided,
     ),
   ),
 );
@@ -291,6 +297,8 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
       layerProjectSetupScriptRunner,
       layerManagedProjectFoldersProvided,
       layerThreadManagementProvided,
+      layerThreadSessionExtrasProvided,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       layerCommandReceiptStoreProvided,
       layerEventSink,
       IdAllocator.layer,
@@ -389,6 +397,7 @@ export const layer = Layer.mergeAll(
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
+  layerThreadSessionExtrasProvided,
 );
 
 export const layerProduction = Layer.mergeAll(
@@ -418,7 +427,11 @@ export const layerProduction = Layer.mergeAll(
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
-  Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provide(
+    ResourceCleanupService.layer.pipe(
+      Layer.provide(Layer.merge(layerScheduledTaskProvided, layerThreadSessionExtrasProvided)),
+    ),
+  ),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),

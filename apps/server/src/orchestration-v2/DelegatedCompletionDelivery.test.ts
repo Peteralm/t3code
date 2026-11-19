@@ -59,6 +59,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
+import * as ThreadSessionExtrasMemory from "./testkit/ThreadSessionExtrasMemory.ts";
 
 const layerPlatformTest = Layer.merge(
   Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
@@ -121,7 +122,7 @@ const layerTestProviderInstanceRegistry = Layer.succeed(
 );
 
 const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
+  RuntimeLayer.layer.pipe(Layer.provide(ThreadSessionExtrasMemory.layerMemorySecretStore)),
   RuntimeLayer.layerEventSink,
   ThreadCommandExecutor.layer,
   EffectOutbox.layer,

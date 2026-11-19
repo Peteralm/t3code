@@ -63,6 +63,8 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as ThreadSessionExtrasMemory from "./testkit/ThreadSessionExtrasMemory.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 
 const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>) =>
   Layer.mock(EventSink.EventSinkV2)({
@@ -87,6 +89,7 @@ const layerTurnItemPositionsTest = Layer.mock(TurnItemPositionStore.TurnItemPosi
 });
 
 const layerRunExecutionTest = RunExecutionService.layer.pipe(
+  Layer.provideMerge(ThreadSessionExtrasMemory.layer),
   Layer.provide(
     Layer.mergeAll(
       McpAppModelContext.layerEmpty,
@@ -970,6 +973,7 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
   }).pipe(
     Effect.provide(
       RunExecutionService.layer.pipe(
+        Layer.provide(ThreadSessionExtrasMemory.layer),
         Layer.provide(
           Layer.mergeAll(
             PreviewAgentActivity.layer,
@@ -1002,6 +1006,82 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
   ),
 );
 
+const startRootRunForExtras = (
+  runExecution: RunExecutionService.RunExecutionServiceV2["Service"],
+  threadId: ThreadId,
+  session: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+) => {
+  const attemptId = RunAttemptId.make(`attempt:${threadId}`);
+  return runExecution.startRootRun({
+    commandId: CommandId.make(`command:${threadId}`),
+    appThread: rootAppThread(threadId),
+    providerSessionId: ProviderSessionId.make(`session:${threadId}`),
+    session,
+    run: {
+      id: RunId.make(`run:${threadId}`),
+      threadId,
+      ordinal: 1,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+    } as OrchestrationV2Run,
+    rootNode: { id: NodeId.make(`node:${threadId}`) } as OrchestrationV2ExecutionNode,
+    checkpointScope: {
+      id: CheckpointScopeId.make(`checkpoint-scope:${threadId}`),
+    } as OrchestrationV2CheckpointScope,
+    providerThread: {
+      id: ProviderThreadId.make(`provider-thread:${threadId}`),
+      driver,
+    } as OrchestrationV2ProviderThread,
+    attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+    attemptId,
+    providerTurnOrdinal: 1,
+    message: {
+      messageId: MessageId.make(`message:${threadId}`),
+      text: "Hello",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+    },
+    modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude" },
+    runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: process.cwd() },
+  });
+};
+
+it.effect("passes the thread's stored session extras to the provider turn", () =>
+  Effect.gen(function* () {
+    const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+    const store = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+    const extras = {
+      mcpServers: [
+        {
+          name: "openbot",
+          type: "http" as const,
+          url: "http://127.0.0.1:4310/mcp",
+          headers: { Authorization: "Bearer token" },
+        },
+      ],
+      appendSystemPrompt: "PINEAPPLE",
+    };
+    const startedWith = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+    const startedWithout = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+    const withExtras = ThreadId.make("thread:run-execution-extras");
+    yield* store.replace(withExtras, extras, Effect.void);
+
+    yield* startRootRunForExtras(runExecution, withExtras, {
+      events: Stream.never,
+      startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+        Deferred.succeed(startedWith, input),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+    yield* startRootRunForExtras(runExecution, ThreadId.make("thread:run-execution-no-extras"), {
+      events: Stream.never,
+      startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+        Deferred.succeed(startedWithout, input),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+
+    assert.deepEqual((yield* Deferred.await(startedWith)).sessionExtras, extras);
+    assert.isFalse("sessionExtras" in (yield* Deferred.await(startedWithout)));
+  }).pipe(Effect.provide(layerRunExecutionTest)),
+);
+
 it.effect("fails the run when its ownership check cannot be read before calling the provider", () =>
   Effect.gen(function* () {
     const guardCalls = yield* Ref.make(0);
@@ -1012,6 +1092,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
     const attemptId = RunAttemptId.make("attempt:run-execution-start-guard-read");
     const providerInstanceId = ProviderInstanceId.make("codex");
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
@@ -1215,6 +1296,7 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
       }>
     >([]);
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
@@ -1327,6 +1409,7 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
     const run = { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run;
     const order = yield* Ref.make<ReadonlyArray<string>>([]);
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
@@ -1428,6 +1511,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
       const guardedWrites = yield* Ref.make(0);
       const writes = yield* Ref.make<ReadonlyArray<ReadonlyArray<OrchestrationV2DomainEvent>>>([]);
       const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(ThreadSessionExtrasMemory.layer),
         Layer.provide(
           Layer.mergeAll(
             McpAppModelContext.layerEmpty,
@@ -1602,6 +1686,7 @@ it.effect("ingests new member threads of an owned child after the root turn term
     const origins = yield* Ref.make<ReadonlyArray<readonly [string, unknown, unknown]>>([]);
     const requests = yield* Ref.make<ReadonlyArray<string>>([]);
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {
@@ -1873,6 +1958,7 @@ it.effect("ends a nested native subagent and its thread when the root run is int
     const grandchildRootId = NodeId.make(`node:${key}:grandchild-root`);
     const finalized = yield* Deferred.make<ReadonlyArray<OrchestrationV2DomainEvent>>();
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
@@ -2491,6 +2577,7 @@ it.effect(
       const ingested = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>>([]);
       const ingestionDone = yield* Deferred.make<void>();
       const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(ThreadSessionExtrasMemory.layer),
         Layer.provide(
           Layer.mergeAll(
             McpAppModelContext.layerEmpty,
@@ -2928,6 +3015,7 @@ it.effect("settles native subagents when a workspace handoff completes the root 
     const written = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
     const ingestionDone = yield* Deferred.make<void>();
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
@@ -4073,6 +4161,7 @@ function captureRootRunTermination(input: {
         }
       });
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           Layer.mock(McpAppModelContext.McpAppModelContext)({
@@ -4648,6 +4737,7 @@ function runBackgroundItemScenario(
           )
         : undefined;
     const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(ThreadSessionExtrasMemory.layer),
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,

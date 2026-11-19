@@ -76,6 +76,7 @@ import {
   makeProviderReplayGate,
   type ProviderReplayGate,
 } from "@t3tools/provider-testing/replayGate";
+import * as ThreadSessionExtrasMemory from "./ThreadSessionExtrasMemory.ts";
 
 export function makeReplayServerConfig(
   scenario: string,
@@ -420,6 +421,7 @@ export function layerWithRegistry<Error>(
     Layer.provide(layerProvidedRegistry),
   );
   const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
+    Layer.provide(ThreadSessionExtrasMemory.layer),
     Layer.provide(
       Layer.mergeAll(
         McpAppModelContext.layerEmpty,
@@ -453,6 +455,7 @@ export function layerWithRegistry<Error>(
     ),
   );
   const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer.pipe(
+    Layer.provide(ThreadSessionExtrasMemory.layer),
     Layer.provide(
       Layer.mergeAll(
         layerEventSinkProvided,

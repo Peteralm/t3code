@@ -170,6 +170,7 @@ it.effect.each(deliveries)(
               applyFlagSettings: () => Effect.void,
               setPermissionMode: () => Effect.void,
               renameSession: () => Effect.void,
+              setMcpServers: () => Effect.succeed([]),
               backgroundTasks: () => Effect.succeed(false),
               mcpServerStatus: Effect.succeed([]),
               readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -520,6 +521,7 @@ it.effect("applies an effort change to the running Claude query without waiting 
               }),
             setPermissionMode: () => Effect.void,
             renameSession: () => Effect.void,
+            setMcpServers: () => Effect.succeed([]),
             backgroundTasks: () => Effect.succeed(false),
             mcpServerStatus: Effect.succeed([]),
             readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -636,6 +638,7 @@ const renamedClaudeSessionTitles = (options: { readonly renameDuringStartup: boo
               Effect.sync(() => {
                 renames.push(title);
               }),
+            setMcpServers: () => Effect.succeed([]),
             backgroundTasks: () => Effect.succeed(false),
             mcpServerStatus: Effect.succeed([]),
             readMcpResource: () => Effect.die("unexpected MCP resource read"),
@@ -862,6 +865,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
                 renameSession: () => Effect.void,
+                setMcpServers: () => Effect.succeed([]),
                 backgroundTasks: () => Effect.succeed(false),
                 mcpServerStatus: Effect.succeed([]),
                 readMcpResource: () => Effect.die("unexpected MCP resource read"),

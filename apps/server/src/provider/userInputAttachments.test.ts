@@ -23,6 +23,7 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as NodeZlib from "node:zlib";
 import { appendUserInputAttachmentPaths } from "./userInputAttachments.ts";
+import * as ThreadSessionExtras from "../orchestration-v2/ThreadSessionExtras.ts";
 
 vi.mock("node:child_process", { spy: true });
 
@@ -490,6 +491,7 @@ describe("question answer paths", () => {
                 Layer.mock(PreviewManager.PreviewManager)({}),
                 Layer.mock(DeviceService.DeviceService)({}),
                 Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                Layer.mock(ThreadSessionExtras.ThreadSessionExtrasStore)({}),
               ),
             ),
           ),

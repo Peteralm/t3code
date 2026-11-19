@@ -844,6 +844,7 @@ function makeReplayQueryRunner(
           replayEffect(() => {
             assertNextOutboundFrame({ type: "query.stop_task", taskId });
           }),
+        setMcpServers: () => Effect.succeed([]),
         backgroundTasks: (toolUseId) =>
           replayEffect(() => {
             assertNextOutboundFrame({ type: "query.background_tasks", toolUseId });

@@ -13,7 +13,7 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { threadIssueKeysEqual, threadSessionExtrasAreSet } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -644,6 +644,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pin.reorder":
     case "thread.active.reorder":
     case "thread.tag.set":
+    case "thread.session-extras.set":
     case "thread.visit":
     case "thread.mark-unread":
     case "thread.metadata.update":
@@ -4103,6 +4104,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unpin"
           | "thread.pin.reorder"
           | "thread.tag.set"
+          | "thread.session-extras.set"
           | "thread.active.reorder"
           | "thread.mark-unread"
           | "thread.metadata.update"
@@ -4140,6 +4142,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Thread ${command.threadId} is deleted.`,
       });
+    }
+    // Clearing is always allowed, so a thread that moved to another provider can drop its extras.
+    if (
+      command.type === "thread.session-extras.set" &&
+      threadSessionExtrasAreSet(command.sessionExtras)
+    ) {
+      const adapter = yield* providerAdapters
+        .get(thread.modelSelection.instanceId)
+        .pipe(mapDispatchError(command));
+      const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+      if (capabilities.sessions.supportsSessionExtras !== true) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Session extras are supported only for Claude threads; provider ${adapter.driver} cannot take them.`,
+        });
+      }
     }
     if (
       command.type === "thread.pull-request.watch" &&
@@ -4789,6 +4808,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: thread.updatedAt,
           };
         }
+        case "thread.session-extras.set": {
+          // Not activity: the thread keeps its place in lists.
+          const { sessionExtrasSet: _previous, ...rest } = thread;
+          return threadSessionExtrasAreSet(command.sessionExtras)
+            ? { ...rest, sessionExtrasSet: true }
+            : rest;
+        }
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {
@@ -5251,6 +5277,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.active-reordered" as const;
         case "thread.tag.set":
           return "thread.tags-updated" as const;
+        case "thread.session-extras.set":
+          return "thread.session-extras-updated" as const;
         case "thread.mark-unread":
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
@@ -5342,6 +5370,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           threadId: command.threadId,
           request: { type: "provider-session.apply-thread-title", title: updatedThread.title },
+        } satisfies PendingOrchestrationEffectV2,
+      ]);
+    }
+
+    // Queued even while no session is live: the next process start reads the stored extras anyway.
+    if (command.type === "thread.session-extras.set") {
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        {
+          id: `effect:${command.commandId}:provider-session.apply-session-extras`,
+          commandId: command.commandId,
+          threadId: command.threadId,
+          request: { type: "provider-session.apply-session-extras" },
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
@@ -15160,6 +15201,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.pin.reorder":
       case "thread.active.reorder":
       case "thread.tag.set":
+      case "thread.session-extras.set":
       case "thread.mark-unread":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":

@@ -22,6 +22,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -85,6 +86,16 @@ export interface ProviderTurnControlServiceV2Shape {
     | ProviderSessionManager.ProviderSessionManagerV2Error
     | ProviderAdapter.ProviderAdapterV2Error
   >;
+  /** Best effort: a provider thread that is no longer live reads the extras when its next turn starts. */
+  readonly applySessionExtras: (input: {
+    readonly threadId: ThreadId;
+  }) => Effect.Effect<
+    void,
+    | ProjectionStore.ProjectionStoreV2Error
+    | ProviderSessionManager.ProviderSessionManagerV2Error
+    | ProviderAdapter.ProviderAdapterV2Error
+    | ThreadSessionExtras.ThreadSessionExtrasStoreError
+  >;
   /** Best effort: a provider thread that is no longer live picks the title up when its next turn starts. */
   readonly applyThreadTitle: (input: {
     readonly threadId: ThreadId;
@@ -117,10 +128,12 @@ export const layer: Layer.Layer<
   | McpAppModelContext.McpAppModelContext
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
+  | ThreadSessionExtras.ThreadSessionExtrasStore
 > = Layer.effect(
   ProviderTurnControlServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const sessionExtras = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
@@ -259,6 +272,24 @@ export const layer: Layer.Layer<
           yield* session.value.applyModelSelection({
             providerThread,
             modelSelection: input.modelSelection,
+          });
+        },
+      ),
+      applySessionExtras: Effect.fn("ProviderTurnControlService.applySessionExtras")(
+        function* (input) {
+          const { thread, providerThreads } = yield* projections.getThreadRecords(input.threadId, [
+            "providerThreads",
+          ]);
+          const providerThread = providerThreads.find(
+            (candidate) => candidate.id === thread.activeProviderThreadId,
+          );
+          if (!providerThread?.providerSessionId) return;
+          const session = yield* sessions.get(providerThread.providerSessionId);
+          if (Option.isNone(session) || session.value.applySessionExtras === undefined) return;
+          const extras = yield* sessionExtras.read(input.threadId);
+          yield* session.value.applySessionExtras({
+            providerThread,
+            sessionExtras: Option.getOrUndefined(extras),
           });
         },
       ),

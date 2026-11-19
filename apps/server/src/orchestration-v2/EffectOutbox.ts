@@ -54,6 +54,10 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("provider-session.apply-thread-title"),
     title: Schema.String,
   }),
+  // Carries no extras: their header values stay in the secret store, read when it runs.
+  Schema.Struct({
+    type: Schema.Literal("provider-session.apply-session-extras"),
+  }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.start"),
     runId: RunId,
@@ -121,6 +125,9 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("preview.cleanup"),
   }),
   Schema.Struct({
+    type: Schema.Literal("session-extras.cleanup"),
+  }),
+  Schema.Struct({
     type: Schema.Literal("attachment.cleanup"),
     attachmentIds: Schema.Array(Schema.String),
     skipReferenced: Schema.optional(Schema.Boolean),
@@ -147,6 +154,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "scheduled-tasks.cleanup",
   "terminal.cleanup",
   "preview.cleanup",
+  "session-extras.cleanup",
   "attachment.cleanup",
   "thread-title.generate",
   "delegated-tasks.stop",
@@ -155,6 +163,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
 export const PROCESS_BOUND_EFFECT_TYPES = [
   "provider-session.apply-model-selection",
   "provider-session.apply-thread-title",
+  "provider-session.apply-session-extras",
   "provider-turn.start",
   "provider-turn.interrupt",
   "provider-turn.steer",

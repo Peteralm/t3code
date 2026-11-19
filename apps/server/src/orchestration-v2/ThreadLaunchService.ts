@@ -21,6 +21,7 @@ import {
   type ScheduledTaskId,
   TextGenerationError,
   ThreadId,
+  type ThreadSessionExtras as ThreadSessionExtrasValue,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -59,6 +60,8 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -112,6 +115,8 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  /** Stored before the first run starts, so the thread's first provider process opens with them. */
+  readonly sessionExtras?: ThreadSessionExtrasValue;
 }
 
 type PreparationInput = Pick<
@@ -223,7 +228,9 @@ export class ThreadLaunchService extends Context.Service<
       input: ThreadLaunchInput,
     ) => Effect.Effect<
       ThreadLaunchResult,
-      ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+      | ThreadLaunchError
+      | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+      | ThreadSessionExtras.ThreadSessionExtrasUnsupportedError
     >;
     /** Check a new worktree's base ref and branch name before creation for early errors; launch otherwise accepts and reports these failures inside the thread. */
     readonly checkWorktreeBase: (
@@ -276,6 +283,8 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const sessionExtrasStore = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+  const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
@@ -1237,6 +1246,17 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         instanceId: input.modelSelection.instanceId,
       });
+      // Refuse before claiming a thread, so an unsupported provider leaves nothing behind.
+      if (input.sessionExtras !== undefined && Option.isNone(launchReceipt)) {
+        yield* ThreadSessionExtras.assertProviderTakesSessionExtras(
+          input.modelSelection.instanceId,
+        ).pipe(
+          Effect.provideService(
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+            providerAdapters,
+          ),
+        );
+      }
       return yield* Effect.gen(function* () {
         // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
         const reusableLaunchReceipt =
@@ -1361,6 +1381,19 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+        }
+        // Before the first run's preparation is scheduled, so its provider process opens with them.
+        if (input.sessionExtras !== undefined) {
+          yield* ThreadSessionExtras.dispatchSet({
+            type: "thread.session-extras.set",
+            commandId: CommandId.make(`${input.commandId}:session-extras`),
+            threadId,
+            sessionExtras: input.sessionExtras,
+          }).pipe(
+            Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+            Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, sessionExtrasStore),
+            Effect.mapError(mapError(input, "update-thread", threadId)),
+          );
         }
         let runId: RunId | null = null;
         let messageSequence: number | undefined;

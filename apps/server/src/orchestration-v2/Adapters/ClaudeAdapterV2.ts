@@ -134,6 +134,7 @@ import {
   type ThreadId,
   resolveIdleCompaction,
   isDelegatedAppThread,
+  type ThreadSessionExtras,
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -522,6 +523,7 @@ export const ClaudeProviderCapabilitiesV2 = {
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: false,
     pendingRequestsSurviveRestart: false,
+    supportsSessionExtras: true,
   },
   threads: {
     canCreateEmptyThread: true,
@@ -680,6 +682,10 @@ export interface ClaudeAgentSdkQuerySession {
     mode: PermissionMode,
   ) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
   readonly renameSession: (title: string) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+  /** Replaces the process's MCP servers and returns the names that failed to connect. */
+  readonly setMcpServers: (
+    servers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
+  ) => Effect.Effect<ReadonlyArray<string>, ClaudeAgentSdkQueryRunnerError>;
   readonly stopTask: (taskId: string) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
   readonly backgroundTasks: (
     toolUseId: string,
@@ -1120,6 +1126,16 @@ export type ClaudeAgentSdkProtocolLogEvent =
       readonly payload: {
         readonly type: "query.rename_session";
         readonly title: string;
+      };
+    }
+  | {
+      readonly direction: "outgoing";
+      readonly stage: "decoded";
+      readonly payload: {
+        readonly type: "query.set_mcp_servers";
+        // Names only: server configs carry credential headers.
+        readonly servers: ReadonlyArray<string>;
+        readonly failed: ReadonlyArray<string>;
       };
     }
   | {
@@ -1808,6 +1824,31 @@ export const layerQueryRunner: Layer.Layer<
               }),
             ),
           ),
+        setMcpServers: (servers) =>
+          Effect.tryPromise({
+            try: () => queryRuntime.setMcpServers(servers),
+            catch: (cause) => queryRunnerError(cause, "setMcpServers"),
+          }).pipe(
+            Effect.timeoutOrElse({
+              duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+              orElse: () =>
+                Effect.fail(
+                  queryRunnerError(
+                    new ClaudeMcpRegistrationTimeoutError({ phase: "setMcpServers" }),
+                    "setMcpServers",
+                  ),
+                ),
+            }),
+            // Errors can echo headers, which carry credentials; keep only server names.
+            Effect.map((result) => Object.keys(result.errors)),
+            Effect.tap((failed) =>
+              logProtocolEvent({
+                direction: "outgoing",
+                stage: "decoded",
+                payload: { type: "query.set_mcp_servers", servers: Object.keys(servers), failed },
+              }),
+            ),
+          ),
         renameSession: (title) =>
           Effect.tryPromise({
             try: () =>
@@ -2184,6 +2225,8 @@ export function makeClaudeQueryOptions(input: {
   readonly sdkSettings?: string | ClaudeSdkSettings;
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  /** The thread's own MCP servers and system prompt text, after T3's. */
+  readonly sessionExtras?: ThreadSessionExtras;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
@@ -2220,7 +2263,9 @@ export function makeClaudeQueryOptions(input: {
   const launchAppendSystemPrompt = [
     input.appendSystemPromptFileText?.replace(/\r?\n$/, ""),
     launchArgAppendSystemPrompt,
+    input.sessionExtras?.appendSystemPrompt,
   ].filter((text): text is string => typeof text === "string" && text.length > 0);
+  const mcpServers = claudeMcpServersWithExtras(input.mcpServers, input.sessionExtras);
   const requestThinkingSummaries =
     compiledSelection.settings.alwaysThinkingEnabled !== false &&
     extraArgs["thinking-display"] !== "omitted";
@@ -2331,7 +2376,7 @@ export function makeClaudeQueryOptions(input: {
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
-    ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+    ...(mcpServers === undefined ? {} : { mcpServers }),
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
@@ -2509,6 +2554,27 @@ export function claudeMcpQueryOverrides(input: {
     },
   };
 }
+
+/** T3's own servers win a name clash, though the contract already refuses T3's names. */
+export function claudeMcpServersWithExtras(
+  base: ClaudeQueryOptions["mcpServers"],
+  extras: ThreadSessionExtras | undefined,
+): ClaudeQueryOptions["mcpServers"] {
+  const servers = extras?.mcpServers ?? [];
+  if (servers.length === 0) return base;
+  const merged: NonNullable<ClaudeQueryOptions["mcpServers"]> = {};
+  for (const server of servers) {
+    merged[server.name] = {
+      type: "http",
+      url: server.url,
+      ...(server.headers === undefined ? {} : { headers: { ...server.headers } }),
+    };
+  }
+  return { ...merged, ...base };
+}
+
+const claudeExtraMcpServersKey = (extras: ThreadSessionExtras | undefined) =>
+  JSON.stringify(extras?.mcpServers ?? []);
 
 function providerSession(input: {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
@@ -5138,6 +5204,10 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
+  // T3's own servers; a thread's extra servers change without a new process.
+  readonly baseMcpServers: ClaudeQueryOptions["mcpServers"];
+  // The extra servers the process holds; empty after a failed update, so the next turn retries.
+  extraMcpServersKey: string;
   selection: CompiledClaudeModelSelection;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
@@ -12847,6 +12917,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           live.selection = selection;
         });
 
+        // Only the MCP servers change in a running process; the system prompt waits for a new one.
+        const applySessionExtrasLive = Effect.fnUntraced(function* (
+          live: ClaudeLiveQueryContext,
+          extras: ThreadSessionExtras | undefined,
+        ) {
+          const key = claudeExtraMcpServersKey(extras);
+          if (live.extraMcpServersKey === key) return;
+          live.extraMcpServersKey = "";
+          const failed = yield* live.query.setMcpServers(
+            claudeMcpServersWithExtras(live.baseMcpServers, extras) ?? {},
+          );
+          live.extraMcpServersKey = key;
+          if (failed.length > 0) {
+            yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
+              nativeThreadId: live.nativeThreadId,
+              servers: failed,
+            });
+          }
+        });
+
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           nativeThreadId: string,
@@ -12924,6 +13014,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !existing.stopping &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
+            yield* applySessionExtrasLive(existing, turnInput.sessionExtras).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("orchestration-v2.claude-live-session-extras-failed", { cause }),
+              ),
+            );
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
             // Auto/default may reflect a policy restriction that forbids restoring bypass.
             if (existing.permissionMode === "plan" && existing.openedPermissionMode !== "plan") {
@@ -13028,6 +13123,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(mcpOverrides.mcpServers === undefined
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
+            ...(turnInput.sessionExtras === undefined
+              ? {}
+              : { sessionExtras: turnInput.sessionExtras }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
@@ -13098,6 +13196,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
             query: querySession,
             queryPolicyKey,
+            baseMcpServers: mcpOverrides.mcpServers,
+            extraMcpServersKey: claudeExtraMcpServersKey(turnInput.sessionExtras),
             selection: compiledSelection,
             closed,
             lastTurn: null,
@@ -14383,6 +14483,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* applySelectionLive(live, selection).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("orchestration-v2.claude-live-selection-failed", { cause }),
+              ),
+            );
+          }),
+          applySessionExtras: Effect.fn("ClaudeAdapterV2.applySessionExtras")(function* ({
+            providerThread,
+            sessionExtras,
+          }) {
+            const live = yield* Ref.get(queryContext);
+            if (
+              live === null ||
+              live.stopping ||
+              live.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+            ) {
+              return;
+            }
+            // A failed update leaves the key empty, so the next turn applies the servers again.
+            yield* applySessionExtrasLive(live, sessionExtras).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("orchestration-v2.claude-live-session-extras-failed", { cause }),
               ),
             );
           }),

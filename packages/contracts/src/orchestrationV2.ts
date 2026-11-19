@@ -45,6 +45,7 @@ import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
+import { ThreadSessionExtras } from "./threadSessionExtras.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import {
   OrchestrationSearchThreadsInput,
@@ -277,6 +278,8 @@ export const OrchestrationV2SessionCapabilities = Schema.Struct({
   supportsProviderSwitchingViaHandoff: Schema.Boolean,
   supportsRuntimeModeSwitchInSession: Schema.Boolean,
   pendingRequestsSurviveRestart: Schema.Boolean,
+  // Takes a thread's `sessionExtras` (extra MCP servers, appended system prompt).
+  supportsSessionExtras: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2SessionCapabilities = typeof OrchestrationV2SessionCapabilities.Type;
 
@@ -519,6 +522,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
+  /** The thread has session extras; their content stays on the server. Absent means none. */
+  sessionExtrasSet: Schema.optional(Schema.Boolean),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -2019,6 +2024,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.model-selection-updated",
       "thread.provider-switched",
       "thread.guest-share-updated",
+      "thread.session-extras-updated",
     ]),
     payload: OrchestrationV2AppThread,
   }),
@@ -2966,6 +2972,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.model-selection-updated",
       "thread.provider-switched",
       "thread.guest-share-updated",
+      "thread.session-extras-updated",
     ]),
     payload: OrchestrationV2AppThreadJson,
   }),
@@ -3228,6 +3235,16 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     tag: ThreadTag,
     tagged: Schema.Boolean,
+  }),
+  /**
+   * Replaces the thread's session extras; an empty value clears them. The server keeps them
+   * in its secret store before the command commits, and the thread records only that they are set.
+   */
+  Schema.Struct({
+    type: Schema.Literal("thread.session-extras.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    sessionExtras: ThreadSessionExtras,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pin.reorder"),
@@ -3939,6 +3956,8 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       attachments: Schema.Array(ChatAttachment),
     }),
   ),
+  /** Send only to servers that advertise `threadSessionExtras`; older servers drop it. */
+  sessionExtras: Schema.optional(ThreadSessionExtras),
 });
 export type OrchestrationV2ThreadLaunchInput = typeof OrchestrationV2ThreadLaunchInput.Type;
 

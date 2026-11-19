@@ -1,4 +1,4 @@
-import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
+import type { OrchestrationV2HistoricalMessage, ThreadSessionExtras } from "@t3tools/contracts";
 import {
   ChatAttachment,
   CheckpointId,
@@ -559,6 +559,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /** The thread's stored session extras, read from the secret store for this turn. */
+  readonly sessionExtras?: ThreadSessionExtras;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
@@ -759,6 +761,14 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly applyModelSelection?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly modelSelection: ModelSelection;
+  }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /**
+   * Present only on adapters that take per-thread session extras. Applies the MCP servers to a
+   * running process; the next process start applies everything, including the system prompt.
+   */
+  readonly applySessionExtras?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly sessionExtras: ThreadSessionExtras | undefined;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
   /** Renames the provider's native session while its process is running; otherwise the next turn does. */
   readonly applyThreadTitle?: (input: {
