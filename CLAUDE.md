@@ -20,6 +20,14 @@ Windows, from the repo root (or a worktree under `.worktrees\`). Commands that s
   `release/`. Its preflight needs cargo with the `x86_64-pc-windows-msvc` target, python, and the
   VS 18 Build Tools with the Spectre-mitigated MSVC libraries (`VC\Tools\MSVC\<ver>\lib\spectre\x64`).
   On 2026-11-18 this machine lacked the Spectre libraries, so the build stopped at preflight.
+- Test installer without Spectre (never a release; nothing about it goes into a commit): build the
+  resource monitor with `PATH="$HOME/.cargo/bin:$PATH" cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml`,
+  then
+  `PATH="$HOME/.cargo/bin:$PATH" T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR=true ./node_modules/.bin/vp run dist:desktop:win`.
+  Reusing the monitor skips the MSVC/Spectre check in the preflight.
+- Final installer: first add the Visual Studio component
+  `Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre` (Visual Studio Installer, Modify,
+  Individual components), then run the plain command above, without the reuse variable.
 - Isolated test server, never against `~/.t3`:
   `node apps/server/src/bin.ts serve --base-dir <throwaway-home> --port <free-port> <workspace-dir>`
   The server reads providers from `<throwaway-home>/userdata/settings.json`. A bearer token for its
