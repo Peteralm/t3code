@@ -71,6 +71,26 @@ export function makeClaudeRecordedPrompts() {
 }
 export type ClaudeRecordedPrompts = ReturnType<typeof makeClaudeRecordedPrompts>;
 
+/**
+ * Whether each native session has told its thread that the prompt could not change. The provider
+ * thread persists the answer; this process's own answer covers the turns before that save lands.
+ */
+export function makeClaudePromptNotices() {
+  const shown = new Set<string>();
+  return {
+    /** Answers true once per thread: for the one turn that must show the notice. */
+    claim: (nativeThreadId: string, providerThread: OrchestrationV2ProviderThread | undefined) => {
+      if (shown.has(nativeThreadId) || providerThread?.nativeMetadata?.claudePromptNoticeShown) {
+        return false;
+      }
+      shown.add(nativeThreadId);
+      return true;
+    },
+    /** Shown by this process, whether or not the provider thread has saved it yet. */
+    shownHere: (nativeThreadId: string) => shown.has(nativeThreadId),
+  };
+}
+
 /** Shown on a turn whose conversation keeps a system prompt that this start could not change. */
 export const CLAUDE_PROMPT_UNCHANGEABLE_NOTICE = `This Claude Code cannot change a started conversation's system prompt (it needs ${CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION} or newer), so the thread keeps the prompt it started with. Update Claude Code to apply the thread's session extras.`;
 

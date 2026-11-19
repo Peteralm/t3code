@@ -181,7 +181,7 @@ function layerExecutorFor(input: {
         layerDependencies,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
         Layer.mock(ThreadSessionExtras.ThreadSessionExtrasStore)({
-          isUndecodable: () => Effect.succeed(false),
+          removeUndecodable: () => Effect.succeedNone,
           ...input.sessionExtras,
         }),
         Layer.mock(EventSink.EventSinkV2)(input.eventSink ?? {}),
@@ -740,8 +740,9 @@ it.effect("clears unreadable session extras, warns on the run, then starts it", 
     const layer = layerExecutorFor({
       events,
       sessionExtras: {
-        isUndecodable: () => Effect.succeed(true),
-        remove: () => note("remove"),
+        // The store runs the settling under its lock, then drops the bytes.
+        removeUndecodable: (_threadId, settle) =>
+          settle.pipe(Effect.andThen(note("remove")), Effect.as(Option.some(undefined))) as never,
       },
       eventSink: {
         write: (input) =>
@@ -787,7 +788,7 @@ it.effect(
       const layer = layerExecutorFor({
         events,
         sessionExtras: {
-          isUndecodable: () => Effect.fail(new Error("store unavailable") as never),
+          removeUndecodable: () => Effect.fail(new Error("store unavailable") as never),
         },
       });
       yield* Effect.gen(function* () {

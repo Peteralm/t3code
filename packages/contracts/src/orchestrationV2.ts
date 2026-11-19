@@ -1120,6 +1120,9 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   /** Hash of the session-extras prompt text this Claude conversation recorded on its first
       request; absent when it recorded none. Claude Code resends that record on every resume. */
   claudeRecordedPromptHash: Schema.optional(TrimmedNonEmptyString),
+  /** Set once the thread has been told that its Claude Code could not change this conversation's
+      system prompt, so the notice is not shown again, even after a server restart. */
+  claudePromptNoticeShown: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

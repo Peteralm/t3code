@@ -13,6 +13,7 @@ import {
   claudeMcpServersWithExtras,
   CLAUDE_PROMPT_UNCHANGEABLE_NOTICE,
   claudePromptStartMode,
+  makeClaudePromptNotices,
   makeClaudeRecordedPrompts,
 } from "./ClaudeSessionExtras.ts";
 import {
@@ -5691,7 +5692,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     adapterOptions.settings.homePath.trim().length > 0 ||
     adapterOptions.environment.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
   const announcedBypassDowngrades = new Set<ThreadId>();
-  const announcedUnchangeablePrompts = new Set<ThreadId>();
   const readBypassSettings = (filePath: string) =>
     fileSystem.readFileString(filePath).pipe(
       Effect.flatMap(decodeClaudeBypassSettings),
@@ -6048,6 +6048,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
         const recordedPrompts = makeClaudeRecordedPrompts();
+        const promptNotices = makeClaudePromptNotices();
         const goalCheckedTurns = new Set<string>();
         // Background subagents can finish after root settlement; retain their registry for wake evidence and hydration.
         const sessionSubagentsByTaskId = yield* Ref.make(new Map<string, ActiveClaudeSubagent>());
@@ -6351,7 +6352,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             budget === undefined &&
             !hasAppliedTitle &&
             recordedTitle === undefined &&
-            !recordedPrompts.has(nativeThreadId)
+            !recordedPrompts.has(nativeThreadId) &&
+            !promptNotices.shownHere(nativeThreadId)
           ) {
             return providerThread;
           }
@@ -6365,6 +6367,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ...(recordedPromptHash === null
                 ? {}
                 : { claudeRecordedPromptHash: recordedPromptHash }),
+              ...(promptNotices.shownHere(nativeThreadId) ? { claudePromptNoticeShown: true } : {}),
               ...(budget === undefined
                 ? {}
                 : {
@@ -13608,13 +13611,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               if (
                 querySession.promptBlocked &&
-                !announcedUnchangeablePrompts.has(turnInput.threadId)
+                promptNotices.claim(nativeThreadId, turnInput.providerThread)
               ) {
-                announcedUnchangeablePrompts.add(turnInput.threadId);
-                if (announcedUnchangeablePrompts.size > 1000) {
-                  const oldest = announcedUnchangeablePrompts.values().next().value;
-                  if (oldest !== undefined) announcedUnchangeablePrompts.delete(oldest);
-                }
                 const nativeItemId = `prompt-unchangeable:${context.providerTurnId}`;
                 yield* emitProviderEvent({
                   type: "turn_item.updated",

@@ -15911,7 +15911,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   // dispatchWithReceiptEffect owns the dispatch span; this wrapper selects the thread locks.
-  const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+  const dispatchUnderThreadLocks = Effect.fnUntraced(function* (
+    command: OrchestrationV2ServerCommand,
+  ) {
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
       dispatchWithReceiptEffect(command),
@@ -15976,6 +15978,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
   });
+
+  // Groups are checked against their target's project and ancestors, and moving a thread to
+  // another project releases its group, so these commands run one at a time, before any thread lock.
+  // Leaving a group (a null target) checks nothing and needs no turn.
+  const changesGroups = (command: OrchestrationV2ServerCommand) =>
+    command.type === "thread.project.adopt-folder" ||
+    ((command.type === "thread.create" || command.type === "thread.metadata.update") &&
+      command.groupedUnderThreadId !== undefined &&
+      command.groupedUnderThreadId !== null);
+
+  const dispatchWithReceipt = (command: OrchestrationV2ServerCommand) =>
+    changesGroups(command)
+      ? threadDispatch.withGroupingLock(dispatchUnderThreadLocks(command))
+      : dispatchUnderThreadLocks(command);
 
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent) {

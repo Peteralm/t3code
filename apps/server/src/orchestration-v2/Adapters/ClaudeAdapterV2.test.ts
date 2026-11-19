@@ -4317,6 +4317,54 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );
 
+      it.effect("says it once for the thread, even after the server restarts", () =>
+        Effect.gen(function* () {
+          const noticesIn = (run: ExtrasHarness) =>
+            run.events.filter(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "system_notice" &&
+                event.turnItem.title === "System prompt not changed",
+            );
+          const first = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.262"),
+          });
+          yield* startTurn(first, 1, extrasA);
+          yield* finishTurn(first, 1);
+          yield* startInNewProcess(first, 2, extrasB);
+          assert.lengthOf(noticesIn(first), 1);
+          // The thread saved that it was told, next to the prompt it recorded.
+          const saved = latestProviderThread(first);
+          assert.isTrue(saved.nativeMetadata?.claudePromptNoticeShown);
+          assert.equal(
+            saved.nativeMetadata?.claudeRecordedPromptHash,
+            ClaudeSessionExtras.claudeExtrasPromptHash(extrasA),
+          );
+
+          // A restarted server has none of the process's memory, only the saved provider thread.
+          const restartedWith = Effect.fnUntraced(function* (
+            providerThread: OrchestrationV2ProviderThread,
+          ) {
+            const restarted = yield* makeWakeHarnessWithOptions({
+              freshQueueOnReopen: true,
+              cliVersion: Effect.succeed("2.1.262"),
+            });
+            restarted.events.push({
+              type: "provider_thread.updated",
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              providerThread,
+            });
+            yield* startInNewProcess(restarted, 3, extrasB);
+            return noticesIn(restarted).length;
+          });
+          assert.equal(yield* restartedWith(saved), 0);
+          // Without that saved answer the same restart says it again, so the flag is what stops it.
+          const { claudePromptNoticeShown: _shown, ...unsaid } = saved.nativeMetadata ?? {};
+          assert.equal(yield* restartedWith({ ...saved, nativeMetadata: unsaid }), 1);
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
       it.effect("does not warn when the prompt matches the record or the flag is available", () =>
         Effect.gen(function* () {
           const harness = yield* makeWakeHarnessWithOptions({

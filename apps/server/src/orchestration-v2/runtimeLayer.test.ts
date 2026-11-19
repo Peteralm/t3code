@@ -1186,6 +1186,119 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     }),
   );
 
+  it.effect("a thread joining a group waits for that group's thread to finish moving project", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const scratchProjectId = ProjectId.make("group-race-scratch");
+      const folderProjectId = ProjectId.make("group-race-folder");
+      const folder = "/work/group-race/2026-01-01-notes-a1b2c3d4";
+      for (const [projectId, workspaceRoot] of [
+        [scratchProjectId, "/work/group-race"],
+        [folderProjectId, folder],
+      ] as const) {
+        yield* projects.create({
+          commandId: CommandId.make(`${projectId}-create`),
+          projectId,
+          title: projectId,
+          workspaceRoot,
+        });
+      }
+      const moverId = ThreadId.make("group-race-mover");
+      const joinerId = ThreadId.make("group-race-joiner");
+      for (const threadId of [moverId, joinerId]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}-create`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId: scratchProjectId,
+          title: threadId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: folder,
+        });
+      }
+
+      // The move pauses once it has listed the threads grouped under the mover, which are none.
+      const listed = yield* Deferred.make<void>();
+      const releaseMove = yield* Deferred.make<void>();
+      const listGrouped = projections.findThreadIdsGroupedUnder;
+      const listSpy = vi
+        .spyOn(projections, "findThreadIdsGroupedUnder")
+        .mockImplementation((threadId) =>
+          listGrouped(threadId).pipe(
+            Effect.tap(() => Deferred.succeed(listed, undefined)),
+            Effect.tap(() => Deferred.await(releaseMove)),
+          ),
+        );
+      // `joinWaits` hears the second request for the grouping lock: the join asking for its turn.
+      const joinWaits = yield* Deferred.make<void>();
+      const withGroupingLock = executor.withGroupingLock;
+      let groupingRequests = 0;
+      const observeGrouping: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withGroupingLock"] =
+        (effect) =>
+          Effect.suspend(() =>
+            ++groupingRequests === 1
+              ? withGroupingLock(effect)
+              : Deferred.succeed(joinWaits, undefined).pipe(
+                  Effect.andThen(withGroupingLock(effect)),
+                ),
+          );
+      const groupingSpy = vi
+        .spyOn(executor, "withGroupingLock")
+        .mockImplementation(observeGrouping);
+      const outcome = yield* Effect.gen(function* () {
+        const moving = yield* orchestrator
+          .dispatch({
+            type: "thread.project.adopt-folder",
+            commandId: CommandId.make("group-race-move"),
+            threadId: moverId,
+            projectId: folderProjectId,
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(listed);
+        const joining = yield* orchestrator
+          .dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("group-race-join"),
+            threadId: joinerId,
+            groupedUnderThreadId: moverId,
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: () => "grouped",
+              onFailure: (error) => ("cause" in error ? String(error.cause) : error._tag),
+            }),
+            Effect.forkChild({ startImmediately: true }),
+          );
+        yield* Effect.raceFirst(Deferred.await(joinWaits), Fiber.await(joining));
+        // Joining without waiting would commit now, under a thread that is about to leave.
+        assert.isUndefined(joining.pollUnsafe());
+        yield* Deferred.succeed(releaseMove, undefined);
+        yield* Fiber.join(moving);
+        return yield* Fiber.join(joining);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            listSpy.mockRestore();
+            groupingSpy.mockRestore();
+          }),
+        ),
+      );
+      assert.equal(outcome, `Thread ${moverId} belongs to another project.`);
+      const joiner = yield* projections.getThreadShell(joinerId);
+      assert.isNull(joiner?.groupedUnderThreadId ?? null);
+      assert.equal(joiner?.projectId, scratchProjectId);
+      assert.equal((yield* projections.getThreadShell(moverId))?.projectId, folderProjectId);
+    }),
+  );
+
   it.effect("deleted sources keep the html_render pages any live fork shows", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;

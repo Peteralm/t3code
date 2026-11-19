@@ -384,16 +384,30 @@ it.effect("makes a read wait for the replacement of the same thread", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("tells stored bytes that cannot be decoded from none and from readable extras", () =>
+it.effect("settles and drops stored bytes only when they cannot be decoded", () =>
   Effect.gen(function* () {
     const secrets = yield* ServerSecretStore.ServerSecretStore;
     const name = `thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`;
     const store = yield* ThreadSessionExtras.make;
-    assert.isFalse(yield* store.isUndecodable(threadId));
+    let settled = 0;
+    const settle = Effect.sync(() => ++settled);
+    assert.isTrue(Option.isNone(yield* store.removeUndecodable(threadId, settle)));
     yield* replaceWith(store, threadId, first, Effect.void);
-    assert.isFalse(yield* store.isUndecodable(threadId));
+    assert.isTrue(Option.isNone(yield* store.removeUndecodable(threadId, settle)));
+    assert.deepEqual(yield* store.read(threadId), Option.some(first));
+    assert.equal(settled, 0);
+
     yield* secrets.set(name, new TextEncoder().encode("{not json"));
-    assert.isTrue(yield* store.isUndecodable(threadId));
+    assert.deepEqual(yield* store.removeUndecodable(threadId, settle), Option.some(1));
+    assert.isTrue(Option.isNone(yield* secrets.get(name)));
+
+    // A settling that fails keeps the bytes, so the next start settles again.
+    yield* secrets.set(name, new TextEncoder().encode("{not json"));
+    const failed = yield* store
+      .removeUndecodable(threadId, Effect.fail("refused" as const))
+      .pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(failed));
+    assert.isTrue(Option.isSome(yield* secrets.get(name)));
   }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
 );
 
@@ -403,16 +417,20 @@ const settleInput = {
   runId: RunId.make("run:settle"),
 };
 
-const settleHarness = () => {
+const settleHarness = (beforeRecord: Effect.Effect<void> = Effect.void) => {
   const calls: Array<string> = [];
   const notices: Array<unknown> = [];
   const layer = Layer.mergeAll(
     Layer.mock(ThreadManagement.ThreadManagementService)({
       dispatch: (command) =>
-        Effect.sync(() => {
-          calls.push(`dispatch:${command.type}`);
-          return {} as never;
-        }),
+        beforeRecord.pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              calls.push(`dispatch:${command.type}`);
+              return {} as never;
+            }),
+          ),
+        ),
     }),
     Layer.mock(EventSink.EventSinkV2)({
       write: (input) =>
@@ -471,6 +489,36 @@ it.effect("leaves readable extras and threads without extras alone when settling
     yield* settle;
     assert.deepEqual(harness.calls, []);
     assert.deepEqual(yield* store.read(threadId), Option.some(first));
+  }),
+);
+
+it.effect("keeps the extras a set stores while unreadable ones are being settled", () =>
+  Effect.gen(function* () {
+    const secrets = memorySecrets();
+    const name = `thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`;
+    secrets.entries.set(name, new TextEncoder().encode("{not json"));
+    const store = yield* ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer));
+    const recording = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const harness = settleHarness(
+      Deferred.succeed(recording, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    );
+    const settling = yield* ThreadSessionExtras.settleUndecodableSessionExtras(settleInput).pipe(
+      Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, store),
+      Effect.provide(harness.layer),
+      Effect.forkChild,
+    );
+    // The settling has found the bytes unreadable and is recording that; a set arrives now.
+    yield* Deferred.await(recording);
+    const setting = yield* replaceWith(store, threadId, first, Effect.void).pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    yield* Effect.yieldNow;
+    assert.isUndefined(setting.pollUnsafe());
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(settling);
+    yield* Fiber.join(setting);
+    assert.deepEqual(yield* store.read(threadId), Option.some(first));
+    assert.deepEqual(harness.calls, ["dispatch:thread.session-extras.record", "notice"]);
   }),
 );
 
