@@ -12092,5 +12092,22 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
+  "adaef12c8fd17536": "Impossible d’annuler la modification du groupe",
+  "67e15ba9be5ed08c": "Impossible de retirer le fil du groupe",
+  "7013b5da3e8c3c01": "Impossible d’ajouter le fil au groupe",
+  "c0c2cc978ca339af": "Clore le groupe ({count})",
+  "b9357a68c93b554b": "Dégrouper",
+  "51235c20048da041": "Grouper ({count})",
+  "efb0ce9e17a40413": "Retirer du groupe",
+  "ace4534f0a06f7ca": "{count, plural, one {{count} fil groupé} other {{count} fils groupés}}",
+  "3d24477235ab6539": "{count, plural, one {{count} fil dégroupé} other {{count} fils dégroupés}}",
+  "8d3276e70056cb2e": "Regroupement annulé pour {count, plural, one {{count} fil} other {{count} fils}}",
+  "6eab711ee1db015a": "Dégroupement annulé pour {count, plural, one {{count} fil} other {{count} fils}}",
+  "070e8d2523890f69": "{count, plural, one {{count} fil} other {{count} fils}}",
+  "5455363761f2d10e": "{count, plural, one {Replier {count} fil groupé} other {Replier {count} fils groupés}}",
+  "43e6d5b948742ed5": "Grouper",
+  "5bbb8b9c722f7823": "Dégrouper",
+  "e88a811b5f713e71": "{count, plural, =1 {Groupé,} other {{count} groupés,}}",
+  "79c933ab2af428a8": "{count, plural, =1 {Dégroupé,} other {{count} dégroupés,}}"
 }

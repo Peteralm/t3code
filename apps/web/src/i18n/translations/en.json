@@ -12101,5 +12101,22 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "adaef12c8fd17536": "Failed to undo the group change",
+  "67e15ba9be5ed08c": "Failed to remove thread from group",
+  "7013b5da3e8c3c01": "Failed to add thread to group",
+  "c0c2cc978ca339af": "Settle group ({count})",
+  "b9357a68c93b554b": "Ungroup",
+  "51235c20048da041": "Group ({count})",
+  "efb0ce9e17a40413": "Remove from group",
+  "ace4534f0a06f7ca": "Grouped {count, plural, one {{count} thread} other {{count} threads}}",
+  "3d24477235ab6539": "Ungrouped {count, plural, one {{count} thread} other {{count} threads}}",
+  "8d3276e70056cb2e": "Undid grouping of {count, plural, one {{count} thread} other {{count} threads}}",
+  "6eab711ee1db015a": "Undid ungrouping of {count, plural, one {{count} thread} other {{count} threads}}",
+  "070e8d2523890f69": "{count, plural, one {{count} thread} other {{count} threads}}",
+  "5455363761f2d10e": "{count, plural, one {Fold {count} grouped thread} other {Fold {count} grouped threads}}",
+  "43e6d5b948742ed5": "Group",
+  "5bbb8b9c722f7823": "Ungroup",
+  "e88a811b5f713e71": "{count, plural, =1 {Grouped,} other {Grouped {count},}}",
+  "79c933ab2af428a8": "{count, plural, =1 {Ungrouped,} other {Ungrouped {count},}}"
 }
