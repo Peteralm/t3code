@@ -1304,6 +1304,84 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     return () => spy.mockRestore();
   };
 
+  it.effect("two threads grouped under each other at the same time do not form a loop", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("group-loop-project");
+      yield* projects.create({
+        commandId: CommandId.make("group-loop-project-create"),
+        projectId,
+        title: "Group loop",
+        workspaceRoot: "/work/group-loop",
+      });
+      const first = ThreadId.make("group-loop-first");
+      const second = ThreadId.make("group-loop-second");
+      for (const threadId of [first, second]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}-create`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId,
+          title: threadId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+      const group = (threadId: ThreadId, groupedUnderThreadId: ThreadId) =>
+        dispatchOutcome({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${threadId}-group-under-${groupedUnderThreadId}`),
+          threadId,
+          groupedUnderThreadId,
+        });
+
+      // The first regroup checks its target while it is still ungrouped, then waits.
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let paused = false;
+      const find = projections.findThread;
+      const spy = vi.spyOn(projections, "findThread").mockImplementation((threadId) =>
+        find(threadId).pipe(
+          Effect.tap(() =>
+            threadId !== second || paused
+              ? Effect.void
+              : Effect.suspend(() => {
+                  paused = true;
+                  return Deferred.succeed(reached, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                  );
+                }),
+          ),
+        ),
+      );
+      const outcomes = yield* Effect.gen(function* () {
+        const firstUnderSecond = yield* group(first, second).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(reached);
+        const secondUnderFirst = yield* group(second, first);
+        yield* Deferred.succeed(release, undefined);
+        return [yield* Fiber.join(firstUnderSecond), secondUnderFirst];
+      }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+      assert.deepEqual(outcomes, ["done", "done"]);
+
+      const groupOf = (threadId: ThreadId) =>
+        projections
+          .getThreadShell(threadId)
+          .pipe(Effect.map((shell) => shell?.groupedUnderThreadId ?? null));
+      // The one that landed second would have closed the loop, so it stays out.
+      assert.equal(yield* groupOf(second), first);
+      assert.isNull(yield* groupOf(first));
+    }),
+  );
+
   it.effect(
     "a thread joining a group that moved project meanwhile is written without a group",
     () =>

@@ -153,6 +153,7 @@ function layerProjectionStore(
       getThreadLinkMetadata: () => Effect.die("unused getThreadLinkMetadata"),
       findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
       findThreadIdsGroupedUnder: () => Effect.die("unused findThreadIdsGroupedUnder"),
+      findGroupedUnderThreadId: () => Effect.die("unused findGroupedUnderThreadId"),
       getThread: () => Effect.die("unused getThread"),
       findThread: () => Effect.die("unused findThread"),
       getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),

@@ -629,6 +629,10 @@ export interface ProjectionStoreV2Shape {
   readonly findThreadIdsGroupedUnder: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  /** The live thread this one is grouped under; null when it is ungrouped, deleted or missing. */
+  readonly findGroupedUnderThreadId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ThreadId | null, ProjectionStoreV2Error>;
   readonly getThread: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2AppThread, ProjectionStoreV2Error>;
@@ -9331,6 +9335,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError(shellSnapshotReadError),
     );
 
+    const findGroupedUnderThreadId = Effect.fn("ProjectionStore.findGroupedUnderThreadId")(
+      function* (threadId: ThreadId) {
+        const rows = yield* sql<{ readonly grouped_under: string | null }>`
+          SELECT json_extract(payload_json, '$.groupedUnderThreadId') AS grouped_under
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId} AND deleted_at IS NULL
+        `;
+        const groupedUnder = rows[0]?.grouped_under;
+        return groupedUnder == null ? null : ThreadId.make(groupedUnder);
+      },
+      Effect.mapError(shellSnapshotReadError),
+    );
+
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
     )(function* ({ before, projectIds, limit }) {
@@ -9486,6 +9503,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadShell: readOnReader(getThreadShell),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       findThreadIdsGroupedUnder: readOnReader(findThreadIdsGroupedUnder),
+      findGroupedUnderThreadId: readOnReader(findGroupedUnderThreadId),
       getThread: readOnReader(getThread),
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),

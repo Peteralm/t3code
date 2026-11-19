@@ -296,3 +296,62 @@ it.effect("releases a thread grouped and moved in the same write, once", () =>
     }
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect("writes a thread ungrouped when its group would close a loop, and keeps chains", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const groupOf = (id: string) =>
+      projections
+        .getThread(ThreadId.make(id))
+        .pipe(Effect.map((thread) => thread.groupedUnderThreadId ?? null));
+    const a = makeThread("a", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", a, now),
+        threadEvent("thread.created", makeThread("b", "project-a", now, "a"), now),
+        threadEvent("thread.created", makeThread("c", "project-a", now, "b"), now),
+      ],
+    });
+    assert.equal(yield* groupOf("c"), ThreadId.make("b"));
+
+    for (const target of ["a", "b", "c"]) {
+      yield* sink.write({
+        events: [
+          threadEvent(
+            "thread.metadata-updated",
+            { ...a, groupedUnderThreadId: ThreadId.make(target) },
+            now,
+          ),
+        ],
+      });
+      assert.isNull(yield* groupOf("a"));
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("writes the second of two threads grouped under each other in one write ungrouped", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", makeThread("a", "project-a", now), now),
+        threadEvent("thread.created", makeThread("b", "project-a", now), now),
+      ],
+    });
+    yield* sink.write({
+      events: [
+        threadEvent("thread.metadata-updated", makeThread("a", "project-a", now, "b"), now),
+        threadEvent("thread.metadata-updated", makeThread("b", "project-a", now, "a"), now),
+      ],
+    });
+    assert.equal(
+      (yield* projections.getThread(ThreadId.make("a"))).groupedUnderThreadId,
+      ThreadId.make("b"),
+    );
+    assert.isNull((yield* projections.getThread(ThreadId.make("b"))).groupedUnderThreadId ?? null);
+  }).pipe(Effect.provide(layer)),
+);
