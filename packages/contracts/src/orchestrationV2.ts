@@ -4279,6 +4279,31 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
   },
 ) {}
 
+/**
+ * Why `orchestration.setThreadSessionExtras` failed. `thread-not-found` and `thread-deleted`: the
+ * thread is not there to take extras. `provider-unsupported`: its provider does not take session
+ * extras (clearing them is always allowed). `failed`: anything else; `message` says what.
+ */
+export const OrchestrationV2SetThreadSessionExtrasErrorReason = Schema.Literals([
+  "thread-not-found",
+  "thread-deleted",
+  "provider-unsupported",
+  "failed",
+]);
+export type OrchestrationV2SetThreadSessionExtrasErrorReason =
+  typeof OrchestrationV2SetThreadSessionExtrasErrorReason.Type;
+
+export class OrchestrationV2SetThreadSessionExtrasError extends Schema.TaggedError<OrchestrationV2SetThreadSessionExtrasError>()(
+  "OrchestrationV2SetThreadSessionExtrasError",
+  {
+    commandId: CommandId,
+    threadId: ThreadId,
+    reason: OrchestrationV2SetThreadSessionExtrasErrorReason,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export class OrchestrationV2GetThreadProjectionError extends Schema.TaggedError<OrchestrationV2GetThreadProjectionError>()(
   "OrchestrationV2GetThreadProjectionError",
   {

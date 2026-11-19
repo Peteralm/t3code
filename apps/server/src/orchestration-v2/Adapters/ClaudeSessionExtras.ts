@@ -4,11 +4,9 @@
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import type {
   OrchestrationV2ProviderThread,
-  ProviderDriverKind,
   ThreadId,
   ThreadSessionExtras,
 } from "@t3tools/contracts";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- prompt hashes are compared synchronously while building query options.
 import * as NodeCrypto from "node:crypto";
@@ -100,34 +98,6 @@ export const claudePromptStartMode = Effect.fn("ClaudeSessionExtras.promptStartM
     return "blocked";
   },
 );
-
-/**
- * Fails a set whose prompt could not reach a conversation that already started, so the client sees
- * it, instead of the thread keeping its first prompt without a word. The live process's record
- * wins over the persisted one, which lags the first turn.
- */
-export const assertClaudeSessionExtras = Effect.fn("ClaudeSessionExtras.assert")(function* (input: {
-  readonly driver: ProviderDriverKind;
-  readonly providerThread: OrchestrationV2ProviderThread | undefined;
-  readonly sessionExtras: ThreadSessionExtras;
-  readonly recordedPrompts: ClaudeRecordedPrompts;
-  readonly cliVersion: Effect.Effect<string | null> | undefined;
-}) {
-  // Without a conversation, the first start records this prompt.
-  const nativeThreadId = input.providerThread?.nativeThreadRef?.nativeId ?? null;
-  if (input.providerThread === undefined || nativeThreadId === null) return;
-  const recorded = input.recordedPrompts.recordedFor(nativeThreadId, input.providerThread);
-  if (recorded === claudeExtrasPromptHash(input.sessionExtras)) return;
-  const version = input.cliVersion === undefined ? null : yield* input.cliVersion;
-  if (claudeTakesPromptSnapshotFlag(version)) return;
-  return yield* new ProviderAdapter.ProviderAdapterSessionExtrasError({
-    driver: input.driver,
-    detail:
-      version === null
-        ? "Claude Code could not be run to check its version, so this thread's system prompt cannot be changed now."
-        : `Claude Code ${version} cannot change the system prompt of a conversation that has started. Update Claude Code to ${CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION} or newer.`,
-  });
-});
 
 /** The part of a live process that takes extra MCP servers. */
 export interface ClaudeLiveExtrasTarget<E> {

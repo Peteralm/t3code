@@ -45,6 +45,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1101,6 +1102,16 @@ it.effect(
       yield* group("c", id("a"));
       assert.equal((yield* projections.getThreadShell(id("c")))?.groupedUnderThreadId, id("a"));
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("reports a thread that does not exist as not found when setting its session extras", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const error = yield* orchestrator
+      .getThreadRecords(ThreadId.make("thread:never-created"), [])
+      .pipe(Effect.flip);
+    assert.equal(ThreadSessionExtras.setSessionExtrasFailureReason(error), "thread-not-found");
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("implements a proposed plan that the command projection leaves out", () =>

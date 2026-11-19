@@ -61,6 +61,7 @@ import {
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
   OrchestrationV2DispatchCommandError,
+  OrchestrationV2SetThreadSessionExtrasError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
@@ -187,6 +188,7 @@ import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import { setSessionExtrasFailureReason } from "./orchestration-v2/ThreadSessionExtras.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ServerSettings from "./serverSettings.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
@@ -2339,16 +2341,18 @@ export const layerWsRpc = (
                       ),
                   }),
                 ),
-                Effect.mapError((cause) => {
-                  const detail = userFacingDispatchErrorMessage(cause);
-                  return new OrchestrationV2DispatchCommandError({
-                    commandId: input.commandId,
-                    commandType: ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras,
-                    message: detail ?? "Failed to set the thread's session extras",
-                    ...(detail === undefined ? {} : { detail }),
-                    cause,
-                  });
-                }),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationV2SetThreadSessionExtrasError({
+                      commandId: input.commandId,
+                      threadId: input.threadId,
+                      reason: setSessionExtrasFailureReason(cause),
+                      message:
+                        userFacingDispatchErrorMessage(cause) ??
+                        "Failed to set the thread's session extras",
+                      cause,
+                    }),
+                ),
               ),
             ),
           ),

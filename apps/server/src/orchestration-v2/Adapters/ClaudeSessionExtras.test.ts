@@ -1,17 +1,14 @@
 import {
-  ProviderDriverKind,
   ThreadId,
   type OrchestrationV2ProviderThread,
   type ThreadSessionExtras,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Logger from "effect/Logger";
 
 import {
   applyClaudeSessionExtrasLive,
-  assertClaudeSessionExtras,
   claudeExtrasPromptHash,
   claudePromptStartMode,
   claudeTakesPromptSnapshotFlag,
@@ -32,7 +29,6 @@ const extras: ThreadSessionExtras = {
   appendSystemPrompt: "End every reply with the word PINEAPPLE.",
 };
 const threadId = ThreadId.make("thread:claude-session-extras");
-const driver = ProviderDriverKind.make("claudeAgent");
 
 const providerThread = (
   recorded: string | undefined,
@@ -106,113 +102,6 @@ it.effect(
         "blocked",
       );
     }),
-);
-
-it.effect("refuses a changed prompt for a started conversation the CLI cannot render", () =>
-  Effect.gen(function* () {
-    const assertExtras = (
-      thread: OrchestrationV2ProviderThread | undefined,
-      sessionExtras: ThreadSessionExtras,
-      version: string | null | undefined,
-      recordedPrompts = makeClaudeRecordedPrompts(),
-    ) =>
-      assertClaudeSessionExtras({
-        driver,
-        providerThread: thread,
-        sessionExtras,
-        recordedPrompts,
-        cliVersion: version === undefined ? undefined : Effect.succeed(version),
-      });
-    const accepted = (
-      thread: OrchestrationV2ProviderThread | undefined,
-      sessionExtras: ThreadSessionExtras,
-      version: string | null | undefined,
-      recordedPrompts = makeClaudeRecordedPrompts(),
-    ) =>
-      assertExtras(thread, sessionExtras, version, recordedPrompts).pipe(
-        Effect.exit,
-        Effect.map(Exit.isSuccess),
-      );
-    const sameHash = claudeExtrasPromptHash(extras)!;
-
-    // An old CLI fails the set, visibly, with what to do about it.
-    const old = yield* assertExtras(providerThread("other-hash"), extras, "2.1.262").pipe(
-      Effect.flip,
-    );
-    assert.equal(old._tag, "ProviderAdapterSessionExtrasError");
-    assert.include(old.message, "2.1.262");
-    assert.include(old.message, "2.1.263");
-
-    // A CLI that cannot be run is not "fine": the set fails and says why.
-    for (const version of [null, undefined]) {
-      const unknown = yield* assertExtras(providerThread("other-hash"), extras, version).pipe(
-        Effect.flip,
-      );
-      assert.equal(unknown._tag, "ProviderAdapterSessionExtrasError");
-      assert.include(unknown.message, "could not be run");
-    }
-    // Dropping the prompt differs from the recorded one too.
-    assert.isTrue(
-      Exit.isFailure(
-        yield* assertExtras(
-          providerThread("other-hash"),
-          { mcpServers: extras.mcpServers },
-          "2.1.262",
-        ).pipe(Effect.exit),
-      ),
-    );
-
-    // Nothing to render: a conversation that has not started records this prompt itself, one that
-    // recorded the same prompt keeps its snapshot, and a CLI with the flag takes any change.
-    assert.isTrue(yield* accepted(providerThread(undefined, false), extras, null));
-    assert.isTrue(yield* accepted(undefined, extras, null));
-    assert.isTrue(yield* accepted(providerThread(sameHash), extras, null));
-    assert.isTrue(yield* accepted(providerThread("other-hash"), extras, "2.1.263"));
-    // A thread that recorded no prompt and gets none has nothing to render.
-    assert.isTrue(
-      yield* accepted(providerThread(undefined), { mcpServers: extras.mcpServers }, null),
-    );
-  }),
-);
-
-it.effect("checks a set against what the live process recorded, not the persisted record", () =>
-  Effect.gen(function* () {
-    const assertExtras = (
-      thread: OrchestrationV2ProviderThread,
-      sessionExtras: ThreadSessionExtras,
-      recordedPrompts: ReturnType<typeof makeClaudeRecordedPrompts>,
-    ) =>
-      assertClaudeSessionExtras({
-        driver,
-        providerThread: thread,
-        sessionExtras,
-        recordedPrompts,
-        cliVersion: Effect.succeed("2.1.262"),
-      }).pipe(Effect.exit, Effect.map(Exit.isSuccess));
-    // The first turn is running: its process recorded this prompt, the thread persisted nothing yet.
-    const live = makeClaudeRecordedPrompts();
-    live.record("native-1", claudeExtrasPromptHash(extras));
-    const firstTurn = providerThread(undefined);
-
-    // Servers without a prompt differ from what the process recorded, and an old CLI cannot drop it.
-    assert.isFalse(yield* assertExtras(firstTurn, { mcpServers: extras.mcpServers }, live));
-    // The same prompt with other servers is what the conversation recorded, so it passes.
-    assert.isTrue(
-      yield* assertExtras(
-        firstTurn,
-        { ...extras, mcpServers: [{ ...extras.mcpServers![0]!, url: "http://127.0.0.1:1/mcp" }] },
-        live,
-      ),
-    );
-
-    // A process that recorded no prompt, with a stale persisted hash behind it.
-    const none = makeClaudeRecordedPrompts();
-    none.record("native-1", null);
-    assert.isFalse(yield* assertExtras(providerThread("stale-hash"), extras, none));
-    assert.isTrue(
-      yield* assertExtras(providerThread("stale-hash"), { mcpServers: extras.mcpServers }, none),
-    );
-  }),
 );
 
 const liveTarget = (

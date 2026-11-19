@@ -473,3 +473,112 @@ it.effect("leaves readable extras and threads without extras alone when settling
     assert.deepEqual(yield* store.read(threadId), Option.some(first));
   }),
 );
+
+it("names the refusals a client can act on, and calls everything else failed", () => {
+  const deleted = new ThreadSessionExtras.ThreadSessionExtrasThreadDeletedError({ threadId });
+  const unsupported = new ThreadSessionExtras.ThreadSessionExtrasUnsupportedError({
+    instanceId: "codex",
+    driver: "codex",
+  });
+  assert.equal(ThreadSessionExtras.setSessionExtrasFailureReason(deleted), "thread-deleted");
+  assert.equal(
+    ThreadSessionExtras.setSessionExtrasFailureReason(unsupported),
+    "provider-unsupported",
+  );
+  // The orchestrator wraps the store's not-found error in its own projection error.
+  assert.equal(
+    ThreadSessionExtras.setSessionExtrasFailureReason({
+      _tag: "OrchestratorProjectionError",
+      cause: { _tag: "ProjectionStoreThreadNotFoundError" },
+    }),
+    "thread-not-found",
+  );
+  assert.equal(
+    ThreadSessionExtras.setSessionExtrasFailureReason({
+      _tag: "OrchestratorProjectionError",
+      cause: { _tag: "SqlError" },
+    }),
+    "failed",
+  );
+  assert.equal(ThreadSessionExtras.setSessionExtrasFailureReason("boom"), "failed");
+  assert.equal(ThreadSessionExtras.setSessionExtrasFailureReason(undefined), "failed");
+});
+
+const setHarness = (thread: { deletedAt: string | null; instanceId: string }) => {
+  const calls: Array<string> = [];
+  const secrets = memorySecrets();
+  const layer = Layer.mergeAll(
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      hasReceipt: () => Effect.succeed(false),
+      getThreadRecords: () =>
+        Effect.succeed({
+          thread: {
+            deletedAt: thread.deletedAt,
+            modelSelection: { instanceId: ProviderInstanceId.make(thread.instanceId) },
+          },
+        } as never),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          calls.push(command.type);
+          return { sequence: 5 } as never;
+        }),
+    }),
+    ProviderAdapterRegistry.layerFromAdapters([
+      fakeAdapter("claudeAgent", () => Effect.succeed(ClaudeProviderCapabilitiesV2)),
+      fakeAdapter("codex", () => Effect.succeed(CodexProviderCapabilitiesV2)),
+    ]),
+    Layer.effect(
+      ThreadSessionExtras.ThreadSessionExtrasStore,
+      ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer)),
+    ),
+  );
+  return { calls, layer };
+};
+
+it.effect("sets a Claude thread's extras and records them, with no check of the Claude Code", () =>
+  Effect.gen(function* () {
+    const harness = setHarness({ deletedAt: null, instanceId: "claudeAgent" });
+    const result = yield* ThreadSessionExtras.setSessionExtras({
+      commandId: CommandId.make("command:set-claude"),
+      threadId,
+      sessionExtras: first,
+    }).pipe(Effect.provide(harness.layer));
+    assert.deepEqual(result, Option.some({ sequence: 5 }));
+    assert.deepEqual(harness.calls, ["thread.session-extras.record"]);
+  }),
+);
+
+it.effect("refuses a deleted thread and a provider without session extras, and nothing else", () =>
+  Effect.gen(function* () {
+    const input = {
+      commandId: CommandId.make("command:set-refused"),
+      threadId,
+      sessionExtras: first,
+    };
+    const deleted = setHarness({
+      deletedAt: "2026-01-01T00:00:00.000Z",
+      instanceId: "claudeAgent",
+    });
+    const deletedError = yield* ThreadSessionExtras.setSessionExtras(input).pipe(
+      Effect.provide(deleted.layer),
+      Effect.flip,
+    );
+    assert.equal(deletedError._tag, "ThreadSessionExtrasThreadDeletedError");
+
+    const codex = setHarness({ deletedAt: null, instanceId: "codex" });
+    const codexError = yield* ThreadSessionExtras.setSessionExtras(input).pipe(
+      Effect.provide(codex.layer),
+      Effect.flip,
+    );
+    assert.equal(codexError._tag, "ThreadSessionExtrasUnsupportedError");
+    assert.deepEqual([...deleted.calls, ...codex.calls], []);
+
+    // Clearing is allowed for a thread that moved to a provider without extras.
+    const cleared = yield* ThreadSessionExtras.setSessionExtras({
+      ...input,
+      commandId: CommandId.make("command:set-cleared"),
+      sessionExtras: {},
+    }).pipe(Effect.provide(codex.layer));
+    assert.isTrue(Option.isNone(cleared));
+  }),
+);

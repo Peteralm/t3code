@@ -8,7 +8,6 @@ import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts"
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
   applyClaudeSessionExtrasLive,
-  assertClaudeSessionExtras,
   claudeExtraMcpServersKey,
   claudeExtrasPromptHash,
   claudeMcpServersWithExtras,
@@ -5897,10 +5896,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       Effect.provideService(Path.Path, path),
     );
 
-  // A conversation's recorded prompt belongs to the conversation, not to one session, so a set
-  // between turns checks what a live process recorded.
-  const recordedPrompts = makeClaudeRecordedPrompts();
-
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
@@ -5909,18 +5904,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     }),
     planSelectionTransition: Effect.fn("ClaudeAdapterV2.planSelectionTransition")(function () {
       return Effect.succeed(turnScopedSelectionTransition());
-    }),
-    assertSessionExtras: Effect.fn("ClaudeAdapterV2.assertSessionExtras")(function* ({
-      providerThread,
-      sessionExtras,
-    }) {
-      yield* assertClaudeSessionExtras({
-        driver: CLAUDE_PROVIDER,
-        providerThread,
-        sessionExtras,
-        recordedPrompts,
-        cliVersion: adapterOptions.cliVersion,
-      });
     }),
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
@@ -6064,6 +6047,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // The title T3 last applied to each native session, so a turn renames it only when the
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
+        const recordedPrompts = makeClaudeRecordedPrompts();
         const goalCheckedTurns = new Set<string>();
         // Background subagents can finish after root settlement; retain their registry for wake evidence and hydration.
         const sessionSubagentsByTaskId = yield* Ref.make(new Map<string, ActiveClaudeSubagent>());

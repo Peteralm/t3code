@@ -2747,11 +2747,10 @@ it.effect(
       const exit = yield* call("refused");
       assert.isTrue(Exit.isFailure(exit));
       const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
-      assert.equal((error as { _tag: string })._tag, "OrchestrationV2DispatchCommandError");
-      assert.equal(
-        (error as { commandType: string }).commandType,
-        ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras,
-      );
+      assert.equal((error as { _tag: string })._tag, "OrchestrationV2SetThreadSessionExtrasError");
+      assert.equal((error as { reason: string }).reason, "provider-unsupported");
+      assert.equal((error as { threadId: string }).threadId, "thread:session-extras");
+      assert.equal((error as { commandId: string }).commandId, "command:refused");
       assert.equal(
         (error as { message: string }).message,
         "Session extras are supported only for Claude threads; provider codex cannot take them.",

@@ -3,6 +3,7 @@
 // server through `launchThread` and `orchestration.setThreadSessionExtras`, never through a command.
 import {
   type CommandId,
+  type OrchestrationV2SetThreadSessionExtrasErrorReason,
   type ProviderInstanceId,
   type RunId,
   type ThreadId,
@@ -17,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -274,25 +276,13 @@ export const setSessionExtras = Effect.fn("ThreadSessionExtras.setSessionExtras"
   if (yield* threads.hasReceipt(input.commandId)) {
     return Option.some(yield* threads.dispatch(record));
   }
-  const { thread, providerThreads } = yield* threads.getThreadRecords(input.threadId, [
-    "providerThreads",
-  ]);
+  const { thread } = yield* threads.getThreadRecords(input.threadId, []);
   if (thread.deletedAt !== null) {
     return yield* new ThreadSessionExtrasThreadDeletedError({ threadId: input.threadId });
   }
   // Clearing is always allowed, so a thread that moved to another provider can drop its extras.
   if (threadSessionExtrasAreSet(input.sessionExtras)) {
-    const adapter = yield* assertProviderTakesSessionExtras(thread.modelSelection.instanceId);
-    // The provider may still be unable to bring these extras to the conversation the thread has
-    // started; that fails the set here, visibly, before anything is stored.
-    if (adapter.assertSessionExtras !== undefined) {
-      yield* adapter.assertSessionExtras({
-        providerThread: providerThreads.find(
-          (candidate) => candidate.id === thread.activeProviderThreadId,
-        ),
-        sessionExtras: input.sessionExtras,
-      });
-    }
+    yield* assertProviderTakesSessionExtras(thread.modelSelection.instanceId);
   }
   const store = yield* ThreadSessionExtrasStore;
   return yield* store.replace(
@@ -302,6 +292,27 @@ export const setSessionExtras = Effect.fn("ThreadSessionExtras.setSessionExtras"
     threads.hasReceipt(input.commandId),
   );
 });
+
+// A missing thread surfaces as a projection error that carries the store's not-found error.
+const causeChainHasTag = (cause: unknown, tag: string): boolean => {
+  for (let depth = 0; depth < 6 && Predicate.isObject(cause); depth += 1) {
+    if (Predicate.isTagged(cause, tag)) return true;
+    cause = (cause as { readonly cause?: unknown }).cause;
+  }
+  return false;
+};
+
+/** The reason a client sees when `setSessionExtras` fails: what the caller can act on, else `failed`. */
+export const setSessionExtrasFailureReason = (
+  cause: unknown,
+): OrchestrationV2SetThreadSessionExtrasErrorReason => {
+  if (Predicate.isTagged(cause, "ThreadSessionExtrasThreadDeletedError")) return "thread-deleted";
+  if (Predicate.isTagged(cause, "ThreadSessionExtrasUnsupportedError")) {
+    return "provider-unsupported";
+  }
+  if (causeChainHasTag(cause, "ProjectionStoreThreadNotFoundError")) return "thread-not-found";
+  return "failed";
+};
 
 export type SetSessionExtrasResult = Option.Option<Orchestrator.OrchestratorV2DispatchResult>;
 export type SetSessionExtrasError = Effect.Error<ReturnType<typeof setSessionExtras>>;

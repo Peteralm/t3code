@@ -256,6 +256,7 @@ import {
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
   OrchestrationV2DispatchCommandError,
+  OrchestrationV2SetThreadSessionExtrasError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
   OrchestrationV2GetThreadProjectionError,
@@ -2099,7 +2100,10 @@ const WsOrchestrationV2SetThreadSessionExtrasRpc = Rpc.make(
   {
     payload: OrchestrationV2RpcSchemas.setThreadSessionExtras.input,
     success: OrchestrationV2RpcSchemas.setThreadSessionExtras.output,
-    error: Schema.Union([OrchestrationV2DispatchCommandError, EnvironmentAuthorizationError]),
+    error: Schema.Union([
+      OrchestrationV2SetThreadSessionExtrasError,
+      EnvironmentAuthorizationError,
+    ]),
   },
 );
 

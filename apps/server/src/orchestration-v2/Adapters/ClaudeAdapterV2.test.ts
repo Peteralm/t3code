@@ -4188,50 +4188,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );
 
-      it.effect("fails a set whose prompt cannot reach a started conversation", () =>
-        Effect.gen(function* () {
-          for (const [cliVersion, accepted] of [
-            [Effect.succeed("2.1.262"), false],
-            [Effect.succeed(null), false],
-            [Effect.succeed("2.1.325"), true],
-          ] as const) {
-            const harness = yield* makeWakeHarnessWithOptions({ cliVersion });
-            const outcome = yield* harness.adapter.assertSessionExtras!({
-              // A conversation that recorded extrasA's prompt, which extrasB would change.
-              providerThread: {
-                ...harness.providerThread,
-                nativeMetadata: {
-                  claudeRecordedPromptHash: ClaudeSessionExtras.claudeExtrasPromptHash(extrasA)!,
-                },
-              },
-              sessionExtras: extrasB,
-            }).pipe(Effect.exit);
-            assert.equal(Exit.isSuccess(outcome), accepted);
-          }
-        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
-      );
-
-      it.effect("checks a set against the prompt the running first turn recorded", () =>
-        Effect.gen(function* () {
-          const harness = yield* makeWakeHarnessWithOptions({
-            cliVersion: Effect.succeed("2.1.262"),
-          });
-          // The first turn is still running: its process recorded extrasA's prompt, and the
-          // thread's persisted record has nothing yet.
-          yield* startTurn(harness, 1, extrasA);
-          const assertSet = (
-            sessionExtras: NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["sessionExtras"]>,
-          ) =>
-            harness.adapter.assertSessionExtras!({
-              providerThread: harness.providerThread,
-              sessionExtras,
-            }).pipe(Effect.exit, Effect.map(Exit.isSuccess));
-          assert.isFalse(yield* assertSet(extrasB));
-          assert.isTrue(yield* assertSet({ ...extrasA, mcpServers: [] }));
-          yield* finishTurn(harness, 1);
-        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
-      );
-
       it.effect("renders it fresh on every start while they differ, and only then", () =>
         Effect.gen(function* () {
           const harness = yield* makeWakeHarnessWithOptions({
@@ -4344,6 +4300,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* finishTurn(harness, 1);
             yield* startInNewProcess(harness, 2, extrasB);
             assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[1]));
+            // The new servers still apply; only the prompt stays the conversation's first one.
+            assert.include(Object.keys(harness.openedOptionsHistory[1]?.mcpServers ?? {}), "other");
             // The thread keeps its first prompt, and the turn says so, once for the thread.
             const notices = () =>
               harness.events.filter(
