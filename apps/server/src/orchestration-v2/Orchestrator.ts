@@ -15981,9 +15981,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // Groups are checked against their target's project and ancestors, and moving a thread to
   // another project releases its group, so these commands run one at a time, before any thread lock.
-  // Leaving a group (a null target) checks nothing and needs no turn.
+  // Leaving a group (a null target) checks nothing and needs no turn. A fork inherits its source's
+  // group, which the source's own regroup can change before the fork reads it, so every fork waits.
   const changesGroups = (command: OrchestrationV2ServerCommand) =>
     command.type === "thread.project.adopt-folder" ||
+    command.type === "thread.fork" ||
     ((command.type === "thread.create" || command.type === "thread.metadata.update") &&
       command.groupedUnderThreadId !== undefined &&
       command.groupedUnderThreadId !== null);

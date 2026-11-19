@@ -4365,6 +4365,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );
 
+      it.effect("does not carry the notice to a fork", () =>
+        Effect.gen(function* () {
+          const source = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.262"),
+          });
+          yield* startTurn(source, 1, extrasA);
+          yield* finishTurn(source, 1);
+          yield* startInNewProcess(source, 2, extrasB);
+          const saved = latestProviderThread(source);
+          assert.isTrue(saved.nativeMetadata?.claudePromptNoticeShown);
+
+          const target = yield* makeWakeHarnessWithOptions({
+            forkSession: () => Effect.succeed({ sessionId: "forked-native-session" }),
+          });
+          const forked = yield* target.runtime.forkThread({
+            sourceProviderThread: saved,
+            targetThreadId: target.threadId,
+          });
+          // The fork copies the transcript, and with it the recorded prompt, but not the notice.
+          assert.equal(
+            forked.nativeMetadata?.claudeRecordedPromptHash,
+            ClaudeSessionExtras.claudeExtrasPromptHash(extrasA),
+          );
+          assert.isUndefined(forked.nativeMetadata?.claudePromptNoticeShown);
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
       it.effect("does not warn when the prompt matches the record or the flag is available", () =>
         Effect.gen(function* () {
           const harness = yield* makeWakeHarnessWithOptions({

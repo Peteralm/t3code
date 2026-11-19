@@ -14,10 +14,10 @@ export class ThreadCommandExecutor extends Context.Service<
      */
     readonly withDeletionLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
     /**
-     * One change to who is grouped under whom plans and commits at a time: a join, a regroup, or a
-     * move to another project that releases the group. Each checks its target against the groups
-     * as they stand, and a thread lock covers only one thread of them. Take it before any thread
-     * lock.
+     * One change to who is grouped under whom plans and commits at a time: a join, a regroup, a
+     * fork (which inherits its source's group), or a move to another project that releases the
+     * group. Each checks its target against the groups as they stand, and a thread lock covers
+     * only one thread of them. Take it before any thread lock.
      */
     readonly withGroupingLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }
