@@ -12036,5 +12036,22 @@
   "27d76249d09eb69f": "검토 가이드 준비됨",
   "faa3bb26abb39c93": "검토 가이드 실패",
   "b7df38b7d8792d78": "가이드 열기",
-  "9e91e9a77b664e4e": "검토 가이드를 시작할 수 없습니다"
+  "9e91e9a77b664e4e": "검토 가이드를 시작할 수 없습니다",
+  "adaef12c8fd17536": "그룹 변경을 실행 취소하지 못했습니다",
+  "67e15ba9be5ed08c": "스레드를 그룹에서 빼지 못했습니다",
+  "7013b5da3e8c3c01": "스레드를 그룹에 추가하지 못했습니다",
+  "c0c2cc978ca339af": "그룹 정리({count})",
+  "b9357a68c93b554b": "그룹 해제",
+  "51235c20048da041": "그룹으로 묶기({count})",
+  "efb0ce9e17a40413": "그룹에서 빼기",
+  "ace4534f0a06f7ca": "{count, plural, other {스레드 {count}개}} 그룹으로 묶음",
+  "3d24477235ab6539": "{count, plural, other {스레드 {count}개}} 그룹 해제함",
+  "8d3276e70056cb2e": "{count, plural, other {스레드 {count}개}} 그룹 묶기 실행 취소함",
+  "6eab711ee1db015a": "{count, plural, other {스레드 {count}개}} 그룹 해제 실행 취소함",
+  "070e8d2523890f69": "{count, plural, other {스레드 {count}개}}",
+  "5455363761f2d10e": "{count, plural, other {그룹 스레드 {count}개 접기}}",
+  "43e6d5b948742ed5": "그룹으로 묶기",
+  "5bbb8b9c722f7823": "그룹 해제",
+  "e88a811b5f713e71": "{count, plural, =1 {그룹으로 묶음,} other {{count}개 그룹으로 묶음,}}",
+  "79c933ab2af428a8": "{count, plural, =1 {그룹 해제됨,} other {{count}개 그룹 해제됨,}}"
 }

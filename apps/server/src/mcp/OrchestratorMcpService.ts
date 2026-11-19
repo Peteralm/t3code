@@ -3150,6 +3150,7 @@ const make = Effect.gen(function* () {
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
                   ...(initialMessage === undefined ? {} : { initialMessage }),
+                  groupedUnderThreadId: parent.thread.id,
                 })
                 .pipe(
                   Effect.mapError((error) =>

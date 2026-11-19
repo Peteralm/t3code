@@ -12099,5 +12099,22 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "adaef12c8fd17536": "Det gick inte att ångra gruppändringen",
+  "67e15ba9be5ed08c": "Det gick inte att ta bort tråden från gruppen",
+  "7013b5da3e8c3c01": "Det gick inte att lägga till tråden i gruppen",
+  "c0c2cc978ca339af": "Markera gruppen som klar ({count})",
+  "b9357a68c93b554b": "Dela upp grupp",
+  "51235c20048da041": "Gruppera ({count})",
+  "efb0ce9e17a40413": "Ta bort från grupp",
+  "ace4534f0a06f7ca": "Grupperade {count, plural, one {{count} tråd} other {{count} trådar}}",
+  "3d24477235ab6539": "Delade upp {count, plural, one {{count} tråd} other {{count} trådar}} från grupp",
+  "8d3276e70056cb2e": "Ångrade gruppering av {count, plural, one {{count} tråd} other {{count} trådar}}",
+  "6eab711ee1db015a": "Ångrade uppdelning av {count, plural, one {{count} tråd} other {{count} trådar}}",
+  "070e8d2523890f69": "{count, plural, one {{count} tråd} other {{count} trådar}}",
+  "5455363761f2d10e": "{count, plural, one {Fäll ihop {count} grupperad tråd} other {Fäll ihop {count} grupperade trådar}}",
+  "43e6d5b948742ed5": "Gruppera",
+  "5bbb8b9c722f7823": "Dela upp grupp",
+  "e88a811b5f713e71": "{count, plural, =1 {Grupperad,} other {Grupperade {count},}}",
+  "79c933ab2af428a8": "{count, plural, =1 {Uppdelad,} other {Uppdelade {count},}}"
 }

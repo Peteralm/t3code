@@ -3014,6 +3014,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           const before = yield* orchestrator.getThreadProjection(child.threadId);
           assert.deepEqual(before.runs[0]?.modelSelection, selection);
           assert.equal(before.messages.length, 1);
+          // The sidebar groups a launched thread under the thread that launched it.
+          assert.equal(before.thread.groupedUnderThreadId, parentThreadId);
           const empty = yield* service.createThreads(scope, {
             ...request,
             clientRequestId: "empty",

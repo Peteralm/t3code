@@ -12092,5 +12092,22 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "adaef12c8fd17536": "Gruppenänderung konnte nicht rückgängig gemacht werden",
+  "67e15ba9be5ed08c": "Thread konnte nicht aus der Gruppe entfernt werden",
+  "7013b5da3e8c3c01": "Thread konnte nicht zur Gruppe hinzugefügt werden",
+  "c0c2cc978ca339af": "Gruppe erledigen ({count})",
+  "b9357a68c93b554b": "Gruppierung aufheben",
+  "51235c20048da041": "Gruppieren ({count})",
+  "efb0ce9e17a40413": "Aus Gruppe entfernen",
+  "ace4534f0a06f7ca": "{count, plural, one {{count} Thread} other {{count} Threads}} gruppiert",
+  "3d24477235ab6539": "Gruppierung von {count, plural, one {{count} Thread} other {{count} Threads}} aufgehoben",
+  "8d3276e70056cb2e": "Gruppieren von {count, plural, one {{count} Thread} other {{count} Threads}} rückgängig gemacht",
+  "6eab711ee1db015a": "Aufheben der Gruppierung von {count, plural, one {{count} Thread} other {{count} Threads}} rückgängig gemacht",
+  "070e8d2523890f69": "{count, plural, one {{count} Thread} other {{count} Threads}}",
+  "5455363761f2d10e": "{count, plural, one {{count} gruppierten Thread einklappen} other {{count} gruppierte Threads einklappen}}",
+  "43e6d5b948742ed5": "Gruppieren",
+  "5bbb8b9c722f7823": "Gruppierung aufheben",
+  "e88a811b5f713e71": "{count, plural, =1 {Gruppiert,} other {{count} gruppiert,}}",
+  "79c933ab2af428a8": "{count, plural, =1 {Gruppierung aufgehoben,} other {{count} entgruppiert,}}"
 }

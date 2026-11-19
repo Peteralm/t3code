@@ -12117,5 +12117,22 @@
   "27d76249d09eb69f": "审查导览已就绪",
   "faa3bb26abb39c93": "审查导览生成失败",
   "b7df38b7d8792d78": "打开导览",
-  "9e91e9a77b664e4e": "无法开始生成审查导览"
+  "9e91e9a77b664e4e": "无法开始生成审查导览",
+  "adaef12c8fd17536": "撤销分组更改失败",
+  "67e15ba9be5ed08c": "将会话移出分组失败",
+  "7013b5da3e8c3c01": "将会话加入分组失败",
+  "c0c2cc978ca339af": "收尾分组（{count}）",
+  "b9357a68c93b554b": "取消分组",
+  "51235c20048da041": "分组（{count}）",
+  "efb0ce9e17a40413": "移出分组",
+  "ace4534f0a06f7ca": "已分组 {count, plural, other {{count} 个会话}}",
+  "3d24477235ab6539": "已取消分组 {count, plural, other {{count} 个会话}}",
+  "8d3276e70056cb2e": "已撤销分组 {count, plural, other {{count} 个会话}}",
+  "6eab711ee1db015a": "已撤销取消分组 {count, plural, other {{count} 个会话}}",
+  "070e8d2523890f69": "{count, plural, other {{count} 个会话}}",
+  "5455363761f2d10e": "{count, plural, other {折叠分组中的 {count} 个会话}}",
+  "43e6d5b948742ed5": "分组",
+  "5bbb8b9c722f7823": "取消分组",
+  "e88a811b5f713e71": "{count, plural, =1 {已分组，} other {已分组 {count} 个，}}",
+  "79c933ab2af428a8": "{count, plural, =1 {已取消分组，} other {已取消分组 {count} 个，}}"
 }

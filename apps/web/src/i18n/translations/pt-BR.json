@@ -12091,5 +12091,22 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "adaef12c8fd17536": "Falha ao desfazer a mudança de grupo",
+  "67e15ba9be5ed08c": "Falha ao tirar a thread do grupo",
+  "7013b5da3e8c3c01": "Falha ao adicionar a thread ao grupo",
+  "c0c2cc978ca339af": "Concluir grupo ({count})",
+  "b9357a68c93b554b": "Desagrupar",
+  "51235c20048da041": "Agrupar ({count})",
+  "efb0ce9e17a40413": "Tirar do grupo",
+  "ace4534f0a06f7ca": "{count, plural, one {{count} thread agrupada} other {{count} threads agrupadas}}",
+  "3d24477235ab6539": "{count, plural, one {{count} thread desagrupada} other {{count} threads desagrupadas}}",
+  "8d3276e70056cb2e": "Agrupamento desfeito em {count, plural, one {{count} thread} other {{count} threads}}",
+  "6eab711ee1db015a": "Desagrupamento desfeito em {count, plural, one {{count} thread} other {{count} threads}}",
+  "070e8d2523890f69": "{count, plural, one {{count} thread} other {{count} threads}}",
+  "5455363761f2d10e": "{count, plural, one {Recolher {count} thread agrupada} other {Recolher {count} threads agrupadas}}",
+  "43e6d5b948742ed5": "Agrupar",
+  "5bbb8b9c722f7823": "Desagrupar",
+  "e88a811b5f713e71": "{count, plural, =1 {Agrupada,} other {{count} agrupadas,}}",
+  "79c933ab2af428a8": "{count, plural, =1 {Desagrupada,} other {{count} desagrupadas,}}"
 }
