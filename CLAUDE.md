@@ -15,8 +15,11 @@ Windows, from the repo root (or a worktree under `.worktrees\`). Commands that s
   only when ...".
 - Format and lint the changed files:
   `./node_modules/.bin/vp fmt <files>` then `./node_modules/.bin/vp lint --report-unused-disable-directives <files>`
-- Windows installer, without installing it: `./node_modules/.bin/vp run dist:desktop:win`
-  (needs cargo, MSVC and python on PATH; the `.exe` lands in `release/`).
+- Windows installer, without installing it:
+  `PATH="$HOME/.cargo/bin:$PATH" ./node_modules/.bin/vp run dist:desktop:win`; the `.exe` lands in
+  `release/`. Its preflight needs cargo with the `x86_64-pc-windows-msvc` target, python, and the
+  VS 18 Build Tools with the Spectre-mitigated MSVC libraries (`VC\Tools\MSVC\<ver>\lib\spectre\x64`).
+  On 2026-11-18 this machine lacked the Spectre libraries, so the build stopped at preflight.
 - Isolated test server, never against `~/.t3`:
   `node apps/server/src/bin.ts serve --base-dir <throwaway-home> --port <free-port> <workspace-dir>`
   The server reads providers from `<throwaway-home>/userdata/settings.json`. A bearer token for its
