@@ -11562,6 +11562,79 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       assert.equal(stayed?.projectId, scratchProjectId);
     }),
   );
+
+  it.effect(
+    "takes a thread out of its group, and its group's threads out of it, when it changes project",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2.pipe(
+          Effect.provide(ProjectionStore.layer),
+        );
+        const scratchProjectId = ProjectId.make("runtime-layer-adopt-group-scratch");
+        const folderProjectId = ProjectId.make("runtime-layer-adopt-group-folder");
+        const folder = "/tmp/runtime-layer-adopt-group-scratch/2026-01-01-notes-a1b2c3d4";
+        for (const [projectId, workspaceRoot] of [
+          [scratchProjectId, "/tmp/runtime-layer-adopt-group-scratch"],
+          [folderProjectId, folder],
+        ] as const) {
+          yield* projects.create({
+            commandId: CommandId.make(`${projectId}-create`),
+            projectId,
+            title: projectId,
+            workspaceRoot,
+          });
+        }
+        const id = (name: string) => ThreadId.make(`runtime-layer-adopt-group-${name}`);
+        const create = (name: string, groupedUnderThreadId?: ThreadId) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${id(name)}-create`),
+            threadId: id(name),
+            projectId: scratchProjectId,
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: folder,
+            ...(groupedUnderThreadId === undefined ? {} : { groupedUnderThreadId }),
+          });
+        // top <- mover <- child, plus a bystander under top that is not touched.
+        yield* create("top");
+        yield* create("mover", id("top"));
+        yield* create("child", id("mover"));
+        yield* create("other-child", id("mover"));
+        yield* create("bystander", id("top"));
+        const childBefore = yield* projections.getThreadShell(id("child"));
+
+        yield* orchestrator.dispatch({
+          type: "thread.project.adopt-folder",
+          commandId: CommandId.make("runtime-layer-adopt-group-move"),
+          threadId: id("mover"),
+          projectId: folderProjectId,
+        });
+
+        const shell = (name: string) => projections.getThreadShell(id(name));
+        const mover = yield* shell("mover");
+        assert.equal(mover?.projectId, folderProjectId);
+        // A group stays inside one project: the mover left its own and released its children.
+        assert.isNull(mover?.groupedUnderThreadId ?? null);
+        for (const name of ["child", "other-child"]) {
+          const released = yield* shell(name);
+          assert.isNull(released?.groupedUnderThreadId ?? null);
+          assert.equal(released?.projectId, scratchProjectId);
+        }
+        // Releasing is arrangement, not activity.
+        assert.deepEqual((yield* shell("child"))?.updatedAt, childBefore?.updatedAt);
+        // Threads the mover was not grouping, and the thread it left, keep their groups.
+        assert.equal((yield* shell("bystander"))?.groupedUnderThreadId, id("top"));
+        assert.isNull((yield* shell("top"))?.groupedUnderThreadId ?? null);
+      }),
+  );
 });
 
 it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {

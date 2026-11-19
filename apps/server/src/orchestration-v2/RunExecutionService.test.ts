@@ -1064,7 +1064,7 @@ it.effect("passes the thread's stored session extras to the provider turn", () =
     const startedWith = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
     const startedWithout = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
     const withExtras = ThreadId.make("thread:run-execution-extras");
-    yield* store.replace(withExtras, extras, Effect.void);
+    yield* store.replace(withExtras, extras, Effect.void, Effect.succeed(false));
 
     yield* startRootRunForExtras(runExecution, withExtras, {
       events: Stream.never,

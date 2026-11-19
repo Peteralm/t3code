@@ -12,7 +12,8 @@ import {
   claudeExtraMcpServersKey,
   claudeExtrasPromptHash,
   claudeMcpServersWithExtras,
-  claudeShouldRenderPromptFresh,
+  CLAUDE_PROMPT_UNCHANGEABLE_NOTICE,
+  claudePromptStartMode,
   makeClaudeRecordedPrompts,
 } from "./ClaudeSessionExtras.ts";
 import {
@@ -5203,6 +5204,8 @@ interface ClaudeLiveQueryContext {
   extraMcpServersKey: string;
   // The extras prompt this process started with, which a /clear session records.
   readonly promptHash: string | null;
+  // This Claude Code could not render the thread's changed prompt, so the conversation keeps its first.
+  readonly promptBlocked: boolean;
   selection: CompiledClaudeModelSelection;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
@@ -5689,6 +5692,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     adapterOptions.settings.homePath.trim().length > 0 ||
     adapterOptions.environment.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
   const announcedBypassDowngrades = new Set<ThreadId>();
+  const announcedUnchangeablePrompts = new Set<ThreadId>();
   const readBypassSettings = (filePath: string) =>
     fileSystem.readFileString(filePath).pipe(
       Effect.flatMap(decodeClaudeBypassSettings),
@@ -5893,6 +5897,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       Effect.provideService(Path.Path, path),
     );
 
+  // A conversation's recorded prompt belongs to the conversation, not to one session, so a set
+  // between turns checks what a live process recorded.
+  const recordedPrompts = makeClaudeRecordedPrompts();
+
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
@@ -5910,6 +5918,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         driver: CLAUDE_PROVIDER,
         providerThread,
         sessionExtras,
+        recordedPrompts,
         cliVersion: adapterOptions.cliVersion,
       });
     }),
@@ -6055,7 +6064,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // The title T3 last applied to each native session, so a turn renames it only when the
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
-        const recordedPrompts = makeClaudeRecordedPrompts();
         const goalCheckedTurns = new Set<string>();
         // Background subagents can finish after root settlement; retain their registry for wake evidence and hydration.
         const sessionSubagentsByTaskId = yield* Ref.make(new Map<string, ActiveClaudeSubagent>());
@@ -13089,7 +13097,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
           const currentPromptHash = claudeExtrasPromptHash(turnInput.sessionExtras);
           // A new session records this start's prompt; a resumed one resends what it recorded.
-          const promptSnapshotOff = yield* claudeShouldRenderPromptFresh({
+          const promptStartMode = yield* claudePromptStartMode({
             threadId: turnInput.threadId,
             recorded: !shouldResume
               ? currentPromptHash
@@ -13097,6 +13105,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             current: currentPromptHash,
             cliVersion: adapterOptions.cliVersion,
           });
+          const promptSnapshotOff = promptStartMode === "fresh";
           const closed = yield* Deferred.make<void, never>();
           const queryOptions = makeClaudeQueryOptions({
             modelSelection: turnInput.modelSelection,
@@ -13207,6 +13216,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             baseMcpServers: mcpOverrides.mcpServers,
             extraMcpServersKey: claudeExtraMcpServersKey(turnInput.sessionExtras),
             promptHash: currentPromptHash,
+            promptBlocked: promptStartMode === "blocked",
             selection: compiledSelection,
             closed,
             lastTurn: null,
@@ -13606,6 +13616,47 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: "completed",
                     title: notice,
                     message: notice,
+                    startedAt,
+                    completedAt: startedAt,
+                    updatedAt: startedAt,
+                  },
+                });
+              }
+              if (
+                querySession.promptBlocked &&
+                !announcedUnchangeablePrompts.has(turnInput.threadId)
+              ) {
+                announcedUnchangeablePrompts.add(turnInput.threadId);
+                if (announcedUnchangeablePrompts.size > 1000) {
+                  const oldest = announcedUnchangeablePrompts.values().next().value;
+                  if (oldest !== undefined) announcedUnchangeablePrompts.delete(oldest);
+                }
+                const nativeItemId = `prompt-unchangeable:${context.providerTurnId}`;
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CLAUDE_PROVIDER,
+                  turnItem: {
+                    id: idAllocator.derive.turnItemFromProviderItem({
+                      driver: CLAUDE_PROVIDER,
+                      nativeItemId,
+                    }),
+                    threadId: turnInput.threadId,
+                    runId: turnInput.runId,
+                    nodeId: turnInput.rootNodeId,
+                    providerThreadId: turnInput.providerThread.id,
+                    providerTurnId: context.providerTurnId,
+                    nativeItemRef: {
+                      driver: CLAUDE_PROVIDER,
+                      nativeId: nativeItemId,
+                      strength: "weak",
+                    },
+                    parentItemId: null,
+                    ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+                    type: "system_notice",
+                    level: "warning",
+                    status: "completed",
+                    title: "System prompt not changed",
+                    message: CLAUDE_PROMPT_UNCHANGEABLE_NOTICE,
                     startedAt,
                     completedAt: startedAt,
                     updatedAt: startedAt,

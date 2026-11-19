@@ -34,7 +34,10 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -93,6 +96,8 @@ function layerExecutorFor(input: {
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
+  readonly sessionExtras?: Partial<ThreadSessionExtras.ThreadSessionExtrasStore["Service"]>;
+  readonly eventSink?: Partial<EventSink.EventSinkV2["Service"]>;
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
   const layerDependencies = Layer.mergeAll(
@@ -175,6 +180,12 @@ function layerExecutorFor(input: {
       Layer.mergeAll(
         layerDependencies,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
+        Layer.mock(ThreadSessionExtras.ThreadSessionExtrasStore)({
+          isUndecodable: () => Effect.succeed(false),
+          ...input.sessionExtras,
+        }),
+        Layer.mock(EventSink.EventSinkV2)(input.eventSink ?? {}),
+        IdAllocator.layer,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
         ServerSettings.layerTest(
           input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
@@ -711,6 +722,100 @@ it.effect("settles a delegated child once its restart continuation fails for goo
       );
       assert.deepEqual(yield* Ref.get(recovered), [threadId]);
     }).pipe(Effect.provide(layer));
+  }),
+);
+
+const startEffect = (now: DateTime.Utc): EffectOutbox.OrchestrationEffectV2 => ({
+  ...restartEffect(now, { type: "detach" }),
+  id: "effect:start:session-extras",
+  request: { type: "provider-turn.start", runId },
+});
+
+it.effect("clears unreadable session extras, warns on the run, then starts it", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const note = (event: string) => Ref.update(events, (current) => [...current, event]);
+    const notices = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    const layer = layerExecutorFor({
+      events,
+      sessionExtras: {
+        isUndecodable: () => Effect.succeed(true),
+        remove: () => note("remove"),
+      },
+      eventSink: {
+        write: (input) =>
+          note("notice").pipe(
+            Effect.andThen(Ref.update(notices, (current) => [...current, ...input.events])),
+            Effect.as([]),
+          ),
+      },
+      threads: {
+        dispatch: (command) =>
+          note(
+            command.type === "thread.session-extras.record"
+              ? `record:${String(command.sessionExtrasSet)}:${command.commandId}`
+              : command.type,
+          ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute(startEffect(now));
+    }).pipe(Effect.provide(layer));
+
+    // The flag clears first, then the run says why, then the bytes go, then the run starts.
+    assert.deepEqual(yield* Ref.get(events), [
+      "record:false:effect:start:session-extras:session-extras-unreadable",
+      "notice",
+      "remove",
+      "start",
+    ]);
+    const [written] = yield* Ref.get(notices);
+    assert.include(JSON.stringify(written), '"type":"system_notice"');
+    assert.include(JSON.stringify(written), '"level":"warning"');
+    assert.include(JSON.stringify(written), runId);
+  }),
+);
+
+it.effect(
+  "starts a run whose session extras cannot be settled, and leaves them for the next start",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = layerExecutorFor({
+        events,
+        sessionExtras: {
+          isUndecodable: () => Effect.fail(new Error("store unavailable") as never),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute(startEffect(now));
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(yield* Ref.get(events), ["start"]);
+    }),
+);
+
+it.effect("leaves readable session extras alone when a run starts", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layer = layerExecutorFor({
+      events,
+      threads: {
+        dispatch: (command) =>
+          Ref.update(events, (current) => [...current, command.type]).pipe(
+            Effect.as({ sequence: 1, storedEvents: [] }),
+          ),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute(startEffect(now));
+    }).pipe(Effect.provide(layer));
+    assert.deepEqual(yield* Ref.get(events), ["start"]);
   }),
 );
 

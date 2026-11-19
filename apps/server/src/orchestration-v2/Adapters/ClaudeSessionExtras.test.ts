@@ -13,7 +13,7 @@ import {
   applyClaudeSessionExtrasLive,
   assertClaudeSessionExtras,
   claudeExtrasPromptHash,
-  claudeShouldRenderPromptFresh,
+  claudePromptStartMode,
   claudeTakesPromptSnapshotFlag,
   makeClaudeRecordedPrompts,
   type ClaudeLiveExtrasTarget,
@@ -76,31 +76,36 @@ it("reads the persisted hash only for a session the process has not recorded", (
   assert.equal(prompts.recordedFor("native-1", persisted), "live-hash");
 });
 
-it.effect("renders the prompt fresh only when it differs and the CLI takes the flag", () =>
-  Effect.gen(function* () {
-    const render = (recorded: string | null, current: string | null, version: string | null) =>
-      claudeShouldRenderPromptFresh({
-        threadId,
-        recorded,
-        current,
-        cliVersion: Effect.succeed(version),
-      });
-    assert.isFalse(yield* render("a", "a", "2.1.325"));
-    assert.isFalse(yield* render(null, null, "2.1.325"));
-    assert.isTrue(yield* render("a", "b", "2.1.325"));
-    assert.isTrue(yield* render("a", null, "2.1.325"));
-    assert.isFalse(yield* render("a", "b", "2.1.262"));
-    assert.isFalse(yield* render("a", "b", null));
-    // No version source at all is the same as an unknown version.
-    assert.isFalse(
-      yield* claudeShouldRenderPromptFresh({
-        threadId,
-        recorded: "a",
-        current: "b",
-        cliVersion: undefined,
-      }),
-    );
-  }),
+it.effect(
+  "renders the prompt fresh only when it differs and the CLI takes the flag, else it is blocked",
+  () =>
+    Effect.gen(function* () {
+      const mode = (recorded: string | null, current: string | null, version: string | null) =>
+        claudePromptStartMode({
+          threadId,
+          recorded,
+          current,
+          cliVersion: Effect.succeed(version),
+        });
+      assert.equal(yield* mode("a", "a", "2.1.325"), "recorded");
+      assert.equal(yield* mode(null, null, "2.1.325"), "recorded");
+      assert.equal(yield* mode("a", "b", "2.1.325"), "fresh");
+      assert.equal(yield* mode("a", null, "2.1.325"), "fresh");
+      assert.equal(yield* mode("a", "b", "2.1.262"), "blocked");
+      assert.equal(yield* mode("a", "b", null), "blocked");
+      // A fork copies its source's recorded prompt and starts with none: an old CLI keeps the source's.
+      assert.equal(yield* mode("a", null, "2.1.262"), "blocked");
+      // No version source at all is the same as an unknown version.
+      assert.equal(
+        yield* claudePromptStartMode({
+          threadId,
+          recorded: "a",
+          current: "b",
+          cliVersion: undefined,
+        }),
+        "blocked",
+      );
+    }),
 );
 
 it.effect("refuses a changed prompt for a started conversation the CLI cannot render", () =>
@@ -109,18 +114,25 @@ it.effect("refuses a changed prompt for a started conversation the CLI cannot re
       thread: OrchestrationV2ProviderThread | undefined,
       sessionExtras: ThreadSessionExtras,
       version: string | null | undefined,
+      recordedPrompts = makeClaudeRecordedPrompts(),
     ) =>
       assertClaudeSessionExtras({
         driver,
         providerThread: thread,
         sessionExtras,
+        recordedPrompts,
         cliVersion: version === undefined ? undefined : Effect.succeed(version),
       });
     const accepted = (
       thread: OrchestrationV2ProviderThread | undefined,
       sessionExtras: ThreadSessionExtras,
       version: string | null | undefined,
-    ) => assertExtras(thread, sessionExtras, version).pipe(Effect.exit, Effect.map(Exit.isSuccess));
+      recordedPrompts = makeClaudeRecordedPrompts(),
+    ) =>
+      assertExtras(thread, sessionExtras, version, recordedPrompts).pipe(
+        Effect.exit,
+        Effect.map(Exit.isSuccess),
+      );
     const sameHash = claudeExtrasPromptHash(extras)!;
 
     // An old CLI fails the set, visibly, with what to do about it.
@@ -159,6 +171,46 @@ it.effect("refuses a changed prompt for a started conversation the CLI cannot re
     // A thread that recorded no prompt and gets none has nothing to render.
     assert.isTrue(
       yield* accepted(providerThread(undefined), { mcpServers: extras.mcpServers }, null),
+    );
+  }),
+);
+
+it.effect("checks a set against what the live process recorded, not the persisted record", () =>
+  Effect.gen(function* () {
+    const assertExtras = (
+      thread: OrchestrationV2ProviderThread,
+      sessionExtras: ThreadSessionExtras,
+      recordedPrompts: ReturnType<typeof makeClaudeRecordedPrompts>,
+    ) =>
+      assertClaudeSessionExtras({
+        driver,
+        providerThread: thread,
+        sessionExtras,
+        recordedPrompts,
+        cliVersion: Effect.succeed("2.1.262"),
+      }).pipe(Effect.exit, Effect.map(Exit.isSuccess));
+    // The first turn is running: its process recorded this prompt, the thread persisted nothing yet.
+    const live = makeClaudeRecordedPrompts();
+    live.record("native-1", claudeExtrasPromptHash(extras));
+    const firstTurn = providerThread(undefined);
+
+    // Servers without a prompt differ from what the process recorded, and an old CLI cannot drop it.
+    assert.isFalse(yield* assertExtras(firstTurn, { mcpServers: extras.mcpServers }, live));
+    // The same prompt with other servers is what the conversation recorded, so it passes.
+    assert.isTrue(
+      yield* assertExtras(
+        firstTurn,
+        { ...extras, mcpServers: [{ ...extras.mcpServers![0]!, url: "http://127.0.0.1:1/mcp" }] },
+        live,
+      ),
+    );
+
+    // A process that recorded no prompt, with a stale persisted hash behind it.
+    const none = makeClaudeRecordedPrompts();
+    none.record("native-1", null);
+    assert.isFalse(yield* assertExtras(providerThread("stale-hash"), extras, none));
+    assert.isTrue(
+      yield* assertExtras(providerThread("stale-hash"), { mcpServers: extras.mcpServers }, none),
     );
   }),
 );

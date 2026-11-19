@@ -73,44 +73,50 @@ export function makeClaudeRecordedPrompts() {
 }
 export type ClaudeRecordedPrompts = ReturnType<typeof makeClaudeRecordedPrompts>;
 
+/** Shown on a turn whose conversation keeps a system prompt that this start could not change. */
+export const CLAUDE_PROMPT_UNCHANGEABLE_NOTICE = `This Claude Code cannot change a started conversation's system prompt (it needs ${CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION} or newer), so the thread keeps the prompt it started with. Update Claude Code to apply the thread's session extras.`;
+
+export type ClaudePromptStartMode = "recorded" | "fresh" | "blocked";
+
 /**
- * Claude Code resends a conversation's recorded prompt on every resume, ignoring the text this
- * start passes. `--system-prompt-snapshot off` renders it fresh but never replaces the record, so
- * every start needs it while the prompt differs from the record, and no start otherwise. Answers
- * whether this start passes it. A Claude Code that lacks the flag cannot render a changed prompt.
+ * A resume resends the recorded prompt; `--system-prompt-snapshot off` renders it fresh without
+ * replacing the record. `recorded`: the record matches. `fresh`: this start passes the flag.
+ * `blocked`: the prompt differs and this Claude Code lacks the flag.
  */
-export const claudeShouldRenderPromptFresh = Effect.fn("ClaudeSessionExtras.renderPromptFresh")(
+export const claudePromptStartMode = Effect.fn("ClaudeSessionExtras.promptStartMode")(
   function* (input: {
     readonly threadId: ThreadId;
     readonly recorded: string | null;
     readonly current: string | null;
     readonly cliVersion: Effect.Effect<string | null> | undefined;
-  }) {
-    if (input.recorded === input.current) return false;
+  }): Effect.fn.Return<ClaudePromptStartMode> {
+    if (input.recorded === input.current) return "recorded";
     const version = input.cliVersion === undefined ? null : yield* input.cliVersion;
-    if (claudeTakesPromptSnapshotFlag(version)) return true;
+    if (claudeTakesPromptSnapshotFlag(version)) return "fresh";
     yield* Effect.logWarning(
       "orchestration-v2.claude-prompt-snapshot-unsupported: this Claude Code cannot render a changed system prompt; the thread keeps its first one.",
       { threadId: input.threadId },
     );
-    return false;
+    return "blocked";
   },
 );
 
 /**
  * Fails a set whose prompt could not reach a conversation that already started, so the client sees
- * it, instead of the thread keeping its first prompt without a word.
+ * it, instead of the thread keeping its first prompt without a word. The live process's record
+ * wins over the persisted one, which lags the first turn.
  */
 export const assertClaudeSessionExtras = Effect.fn("ClaudeSessionExtras.assert")(function* (input: {
   readonly driver: ProviderDriverKind;
   readonly providerThread: OrchestrationV2ProviderThread | undefined;
   readonly sessionExtras: ThreadSessionExtras;
+  readonly recordedPrompts: ClaudeRecordedPrompts;
   readonly cliVersion: Effect.Effect<string | null> | undefined;
 }) {
   // Without a conversation, the first start records this prompt.
-  if (input.providerThread?.nativeThreadRef === undefined) return;
-  // What the thread persisted; a live process may hold a newer record, but this runs between turns.
-  const recorded = input.providerThread.nativeMetadata?.claudeRecordedPromptHash ?? null;
+  const nativeThreadId = input.providerThread?.nativeThreadRef?.nativeId ?? null;
+  if (input.providerThread === undefined || nativeThreadId === null) return;
+  const recorded = input.recordedPrompts.recordedFor(nativeThreadId, input.providerThread);
   if (recorded === claudeExtrasPromptHash(input.sessionExtras)) return;
   const version = input.cliVersion === undefined ? null : yield* input.cliVersion;
   if (claudeTakesPromptSnapshotFlag(version)) return;

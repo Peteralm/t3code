@@ -5687,6 +5687,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       { readonly type: "thread.project.adopt-folder" }
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    groupedThreadIds: ReadonlyArray<ThreadId>,
   ) {
     const reject = (cause: string) =>
       new OrchestratorDispatchError({
@@ -5717,6 +5718,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* reject(`does not work in ${target.value.workspaceRoot}.`);
     }
     const now = yield* DateTime.now;
+    // A group stays inside one project, so a thread that changes project leaves its group and
+    // releases the threads grouped under it, which keep their own project.
+    const projectChanges = command.projectId !== thread.projectId;
     yield* emit(
       events,
       command,
@@ -5725,8 +5729,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       providerInstanceId: thread.providerInstanceId,
       occurredAt: now,
-      payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
+      payload: {
+        ...thread,
+        ...(projectChanges ? { groupedUnderThreadId: null } : {}),
+        projectId: command.projectId,
+        worktreePath: null,
+        updatedAt: now,
+      },
     });
+    if (!projectChanges) return;
+    for (const childId of groupedThreadIds) {
+      const child = yield* findThread(childId);
+      if (child === null || child.deletedAt !== null || child.groupedUnderThreadId !== thread.id) {
+        continue;
+      }
+      // Arrangement, not activity: the child keeps its updatedAt, like any regrouping.
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: child.id,
+        providerInstanceId: child.providerInstanceId,
+        occurredAt: now,
+        payload: { ...child, groupedUnderThreadId: null },
+      });
+    }
   });
 
   const refuseAboveDispatchModeLimit = Effect.fn("orchestrationV2.dispatch.refuseAboveModeLimit")(
@@ -15115,7 +15143,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const dispatchOnce = Effect.fn("orchestrationV2.dispatch.once")(function* (
     command: OrchestrationV2ServerCommand,
-    sideChatIds: ReadonlyArray<ThreadId>,
+    cascadeThreadIds: ReadonlyArray<ThreadId>,
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -15237,7 +15265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // The dispatch wrapper holds each side chat's lock, so none can commit after this plan.
         const plans = [
           yield* planDeletion(command),
-          ...(yield* Effect.forEach(sideChatIds, (threadId) =>
+          ...(yield* Effect.forEach(cascadeThreadIds, (threadId) =>
             planDeletion({
               ...command,
               commandId: CommandId.make(`${command.commandId}:side-chat:${threadId}`),
@@ -15305,7 +15333,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchProviderSessionDetach(command, events, effects);
         break;
       case "thread.project.adopt-folder":
-        yield* dispatchThreadProjectAdoptFolder(command, events);
+        yield* dispatchThreadProjectAdoptFolder(command, events, cascadeThreadIds);
         break;
       case "message.dispatch": {
         const thread = yield* refuseNativeSubagentMessage(command);
@@ -15597,10 +15625,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
-  /** `sideChatIds` are the live side chats a `thread.delete` cascades to, read under their locks. */
+  /**
+   * `cascadeThreadIds` are the other threads the command also writes, read under their locks: the
+   * live side chats a `thread.delete` cascades to, or the threads grouped under one that moves to
+   * another project.
+   */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
-    sideChatIds: ReadonlyArray<ThreadId> = [],
+    cascadeThreadIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
@@ -15649,7 +15681,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* dispatchOnce(command, cascadeThreadIds).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -15908,6 +15940,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (locked, sideChatId) => threadDispatch.withLock(sideChatId, locked),
                 dispatchWithReceiptEffect(command, sideChatIds),
               ),
+            ),
+          ),
+        ),
+      );
+    // The threads grouped under the moved one are written too, so their locks come after its own.
+    if (command.type === "thread.project.adopt-folder")
+      return yield* threadDispatch.withLock(
+        command.threadId,
+        projectionStore.findThreadIdsGroupedUnder(command.threadId).pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+          Effect.flatMap((groupedThreadIds) =>
+            groupedThreadIds.reduce(
+              (locked, groupedThreadId) => threadDispatch.withLock(groupedThreadId, locked),
+              dispatchWithReceiptEffect(command, groupedThreadIds),
             ),
           ),
         ),

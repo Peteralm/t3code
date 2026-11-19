@@ -4211,6 +4211,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );
 
+      it.effect("checks a set against the prompt the running first turn recorded", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            cliVersion: Effect.succeed("2.1.262"),
+          });
+          // The first turn is still running: its process recorded extrasA's prompt, and the
+          // thread's persisted record has nothing yet.
+          yield* startTurn(harness, 1, extrasA);
+          const assertSet = (
+            sessionExtras: NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["sessionExtras"]>,
+          ) =>
+            harness.adapter.assertSessionExtras!({
+              providerThread: harness.providerThread,
+              sessionExtras,
+            }).pipe(Effect.exit, Effect.map(Exit.isSuccess));
+          assert.isFalse(yield* assertSet(extrasB));
+          assert.isTrue(yield* assertSet({ ...extrasA, mcpServers: [] }));
+          yield* finishTurn(harness, 1);
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
       it.effect("renders it fresh on every start while they differ, and only then", () =>
         Effect.gen(function* () {
           const harness = yield* makeWakeHarnessWithOptions({
@@ -4323,6 +4344,46 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* finishTurn(harness, 1);
             yield* startInNewProcess(harness, 2, extrasB);
             assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[1]));
+            // The thread keeps its first prompt, and the turn says so, once for the thread.
+            const notices = () =>
+              harness.events.filter(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "system_notice" &&
+                  event.turnItem.title === "System prompt not changed",
+              );
+            assert.lengthOf(notices(), 1);
+            yield* startInNewProcess(harness, 3, extrasB);
+            assert.lengthOf(notices(), 1);
+          }
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("does not warn when the prompt matches the record or the flag is available", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.262"),
+          });
+          yield* startTurn(harness, 1, extrasA);
+          yield* finishTurn(harness, 1);
+          yield* startInNewProcess(harness, 2, extrasA);
+          const modern = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(modern, 1, extrasA);
+          yield* finishTurn(modern, 1);
+          yield* startInNewProcess(modern, 2, extrasB);
+          for (const run of [harness, modern]) {
+            assert.isFalse(
+              run.events.some(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "system_notice" &&
+                  event.turnItem.title === "System prompt not changed",
+              ),
+            );
           }
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );

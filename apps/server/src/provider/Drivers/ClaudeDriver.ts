@@ -33,6 +33,7 @@ import {
   checkClaudeProviderStatus,
   makePendingClaudeProvider,
   probeClaudeCapabilities,
+  claudeCliVersionOrProbe,
   probeClaudeCliVersion,
   probeClaudeWorkspaceSnapshot,
   type ClaudeCapabilitiesProbe,
@@ -191,15 +192,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         routeModelCatalog: modelRoutes.route,
         // Read at each process start and when extras are set. The snapshot may not have its first
         // probe yet, so a missing version is asked of the binary itself.
-        cliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
-          Effect.flatMap((provider) =>
-            provider.version !== null
-              ? Effect.succeed(provider.version)
-              : probeClaudeCliVersion(effectiveConfig, processEnv).pipe(
-                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                  Effect.provideService(FileSystem.FileSystem, fileSystem),
-                  Effect.provideService(Path.Path, path),
-                ),
+        cliVersion: claudeCliVersionOrProbe(
+          Effect.suspend(() => snapshot.getSnapshot).pipe(
+            Effect.map((provider) => provider.version),
+          ),
+          probeClaudeCliVersion(effectiveConfig, processEnv).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
           ),
         ),
       },

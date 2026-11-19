@@ -27,6 +27,7 @@ import {
   type RuntimeRequestId,
   type ThreadId,
   type ThreadEnvMode,
+  type ThreadSessionExtras,
   type UploadChatAttachment,
   type GuestMessageId,
 } from "@t3tools/contracts";
@@ -1264,6 +1265,26 @@ export const unlinkThreadPullRequest = Effect.fn("EnvironmentCommands.unlinkThre
       ...input,
       type: "thread.pull-request.unlink",
       commandId: yield* allocateCommandId(input),
+    });
+  },
+);
+
+export interface SetThreadSessionExtrasInput extends ThreadCommandInput {
+  /** An empty value clears the thread's extras. */
+  readonly sessionExtras: ThreadSessionExtras;
+}
+
+/**
+ * Replaces a thread's session extras. A dedicated method rather than a command: the extras hold
+ * credential headers, which must not enter a command, receipt or event. Send it only to a server
+ * whose config advertises `threadSessionExtrasRpc`.
+ */
+export const setThreadSessionExtras = Effect.fn("EnvironmentCommands.setThreadSessionExtras")(
+  function* (input: SetThreadSessionExtrasInput) {
+    return yield* request(ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras, {
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      sessionExtras: input.sessionExtras,
     });
   },
 );

@@ -1,11 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type ThreadSessionExtras as ThreadSessionExtrasValue,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -14,13 +17,16 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EventSink from "./EventSink.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 
 const layerTest = ServerConfig.layerTest(process.cwd(), {
@@ -29,6 +35,14 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
 
 // Each call builds a new store over the same secrets directory, as a restarted server would.
 const openStore = ThreadSessionExtras.make.pipe(Effect.provide(ServerSecretStore.layer));
+
+const replaceWith = <A, E, R>(
+  store: ThreadSessionExtras.ThreadSessionExtrasStore["Service"],
+  id: ThreadId,
+  extras: ThreadSessionExtrasValue,
+  commit: Effect.Effect<A, E, R>,
+  wasRecorded: Effect.Effect<boolean> = Effect.succeed(false),
+) => store.replace(id, extras, commit, wasRecorded);
 
 const threadId = ThreadId.make("thread:session-extras/with:odd chars");
 const first: ThreadSessionExtrasValue = {
@@ -47,7 +61,7 @@ const second: ThreadSessionExtrasValue = { appendSystemPrompt: "Second prompt." 
 it.effect("keeps a thread's extras on disk for the next server process", () =>
   Effect.gen(function* () {
     const store = yield* openStore;
-    yield* store.replace(threadId, first, Effect.void);
+    yield* replaceWith(store, threadId, first, Effect.void);
 
     const restarted = yield* openStore;
     assert.deepEqual(yield* restarted.read(threadId), Option.some(first));
@@ -65,11 +79,11 @@ it.effect("keeps a thread's extras on disk for the next server process", () =>
 it.effect("removes the stored extras when a thread clears them or is deleted", () =>
   Effect.gen(function* () {
     const store = yield* openStore;
-    yield* store.replace(threadId, first, Effect.void);
-    yield* store.replace(threadId, { mcpServers: [], appendSystemPrompt: "" }, Effect.void);
+    yield* replaceWith(store, threadId, first, Effect.void);
+    yield* replaceWith(store, threadId, { mcpServers: [], appendSystemPrompt: "" }, Effect.void);
     assert.isTrue(Option.isNone(yield* (yield* openStore).read(threadId)));
 
-    yield* store.replace(threadId, second, Effect.void);
+    yield* replaceWith(store, threadId, second, Effect.void);
     yield* store.remove(threadId);
     assert.isTrue(Option.isNone(yield* (yield* openStore).read(threadId)));
     // Removing what is not there is not an error.
@@ -80,16 +94,22 @@ it.effect("removes the stored extras when a thread clears them or is deleted", (
 it.effect("restores the previous extras when orchestration refuses the change", () =>
   Effect.gen(function* () {
     const store = yield* openStore;
-    const refused = yield* store
-      .replace(threadId, first, Effect.fail("refused" as const))
-      .pipe(Effect.exit);
+    const refused = yield* replaceWith(
+      store,
+      threadId,
+      first,
+      Effect.fail("refused" as const),
+    ).pipe(Effect.exit);
     assert.isTrue(Exit.isFailure(refused));
     assert.isTrue(Option.isNone(yield* store.read(threadId)));
 
-    yield* store.replace(threadId, first, Effect.void);
-    const refusedAgain = yield* store
-      .replace(threadId, second, Effect.fail("refused" as const))
-      .pipe(Effect.exit);
+    yield* replaceWith(store, threadId, first, Effect.void);
+    const refusedAgain = yield* replaceWith(
+      store,
+      threadId,
+      second,
+      Effect.fail("refused" as const),
+    ).pipe(Effect.exit);
     assert.isTrue(Exit.isFailure(refusedAgain));
     assert.deepEqual(yield* (yield* openStore).read(threadId), Option.some(first));
   }).pipe(Effect.provide(layerTest)),
@@ -98,9 +118,16 @@ it.effect("restores the previous extras when orchestration refuses the change", 
 it.effect("runs the commit while the new extras are stored", () =>
   Effect.gen(function* () {
     const store = yield* openStore;
-    const seen = yield* store.replace(threadId, first, store.read(threadId));
-    assert.deepEqual(seen, Option.some(Option.some(first)));
-  }).pipe(Effect.provide(layerTest)),
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    // The commit cannot call `read`: reads wait for the replacement, which waits for the commit.
+    const seen = yield* replaceWith(
+      store,
+      threadId,
+      first,
+      secrets.get(`thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`),
+    );
+    assert.isTrue(Option.isSome(Option.getOrThrow(seen)));
+  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
 );
 
 it.effect("does nothing when the extras equal the stored ones, whatever the header order", () =>
@@ -112,17 +139,17 @@ it.effect("does nothing when the extras equal the stored ones, whatever the head
     let commits = 0;
     const commit = Effect.sync(() => ++commits);
 
-    const written = yield* store.replace(threadId, withHeaders({ A: "1", B: "2" }), commit);
+    const written = yield* replaceWith(store, threadId, withHeaders({ A: "1", B: "2" }), commit);
     assert.deepEqual(written, Option.some(1));
-    const repeated = yield* store.replace(threadId, withHeaders({ B: "2", A: "1" }), commit);
+    const repeated = yield* replaceWith(store, threadId, withHeaders({ B: "2", A: "1" }), commit);
     assert.isTrue(Option.isNone(repeated));
     // Clearing what is not set is the same: nothing to record.
     const other = ThreadId.make("thread:never-set");
-    assert.isTrue(Option.isNone(yield* store.replace(other, {}, commit)));
+    assert.isTrue(Option.isNone(yield* replaceWith(store, other, {}, commit)));
     assert.equal(commits, 1);
     // A different header value is a change.
     assert.isTrue(
-      Option.isSome(yield* store.replace(threadId, withHeaders({ A: "1", B: "3" }), commit)),
+      Option.isSome(yield* replaceWith(store, threadId, withHeaders({ A: "1", B: "3" }), commit)),
     );
     assert.equal(commits, 2);
   }).pipe(Effect.provide(layerTest)),
@@ -138,14 +165,14 @@ it.effect("treats stored extras that no longer decode as none, and a set replace
     assert.isTrue(Option.isNone(yield* store.read(threadId)));
     // Clearing is not "already none": the damaged bytes are removed and the commit runs.
     assert.deepEqual(
-      yield* store.replace(threadId, {}, Effect.succeed("cleared")),
+      yield* replaceWith(store, threadId, {}, Effect.succeed("cleared")),
       Option.some("cleared"),
     );
     assert.isTrue(Option.isNone(yield* secrets.get(name)));
 
     yield* secrets.set(name, new TextEncoder().encode("{not json"));
     assert.deepEqual(
-      yield* store.replace(threadId, first, Effect.succeed("set")),
+      yield* replaceWith(store, threadId, first, Effect.succeed("set")),
       Option.some("set"),
     );
     assert.deepEqual(yield* store.read(threadId), Option.some(first));
@@ -159,7 +186,7 @@ it.effect("restores damaged bytes byte for byte when orchestration refuses the c
     const damaged = new TextEncoder().encode("{not json");
     yield* secrets.set(name, damaged);
     const store = yield* ThreadSessionExtras.make;
-    yield* store.replace(threadId, first, Effect.fail("refused" as const)).pipe(Effect.exit);
+    yield* replaceWith(store, threadId, first, Effect.fail("refused" as const)).pipe(Effect.exit);
     const kept = yield* secrets.get(name);
     assert.isTrue(Option.isSome(kept));
     assert.equal(new TextDecoder().decode(Option.getOrThrow(kept)), "{not json");
@@ -177,7 +204,7 @@ it.effect("finishes the write and the commit together when the caller is interru
       yield* Deferred.await(release);
       committed = true;
     });
-    const fiber = yield* Effect.forkChild(store.replace(threadId, first, commit));
+    const fiber = yield* Effect.forkChild(replaceWith(store, threadId, first, commit));
     yield* Deferred.await(entered);
     // The interrupt arrives between the store write and the commit's end.
     const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
@@ -204,8 +231,8 @@ it.effect("runs concurrent sets of one thread one after the other", () =>
       });
     yield* Effect.all(
       [
-        store.replace(threadId, first, commitAs("first")),
-        store.replace(threadId, second, commitAs("second")),
+        replaceWith(store, threadId, first, commitAs("first")),
+        replaceWith(store, threadId, second, commitAs("second")),
       ],
       { concurrency: "unbounded" },
     );
@@ -249,4 +276,200 @@ it.effect("accepts only providers that declare session extras support", () =>
       ]),
     ),
   ),
+);
+
+const memorySecrets = (options: { failSets?: () => boolean } = {}) => {
+  const entries = new Map<string, Uint8Array>();
+  const service = ServerSecretStore.ServerSecretStore.of({
+    get: (name) => Effect.sync(() => Option.fromNullishOr(entries.get(name))),
+    set: (name, value) =>
+      options.failSets?.() === true
+        ? Effect.fail(
+            new ServerSecretStore.SecretStorePersistError({ resource: name, cause: "disk full" }),
+          )
+        : Effect.sync(() => void entries.set(name, value)),
+    create: (name, value) => Effect.sync(() => void entries.set(name, value)),
+    getOrCreateRandom: (name, bytes) =>
+      Effect.sync(() => entries.get(name) ?? new Uint8Array(bytes)),
+    remove: (name) => Effect.sync(() => void entries.delete(name)),
+  });
+  return { entries, layer: Layer.succeed(ServerSecretStore.ServerSecretStore, service) };
+};
+
+const captureLogs = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const lines: Array<string> = [];
+    const logger = Logger.make(({ message }) => {
+      lines.push(JSON.stringify(message));
+    });
+    yield* effect.pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+    return lines;
+  });
+
+it.effect("keeps the new extras when the commit failed after it recorded them", () =>
+  Effect.gen(function* () {
+    const secrets = memorySecrets();
+    const store = yield* ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer));
+    yield* replaceWith(store, threadId, first, Effect.void);
+
+    // The commit recorded the change and then failed, so a retry replays its receipt: the thread
+    // says it has the new extras, and the store must hold them.
+    const failed = yield* replaceWith(
+      store,
+      threadId,
+      second,
+      Effect.fail("late failure" as const),
+      Effect.succeed(true),
+    ).pipe(Effect.flip);
+    assert.equal(failed, "late failure");
+    assert.deepEqual(yield* store.read(threadId), Option.some(second));
+
+    // A commit that recorded nothing still puts the previous extras back.
+    yield* replaceWith(
+      store,
+      threadId,
+      first,
+      Effect.fail("early failure" as const),
+      Effect.succeed(false),
+    ).pipe(Effect.exit);
+    assert.deepEqual(yield* store.read(threadId), Option.some(second));
+  }),
+);
+
+it.effect("logs a restore that failed and still fails with the commit's own error", () =>
+  Effect.gen(function* () {
+    let failing = false;
+    const secrets = memorySecrets({ failSets: () => failing });
+    const store = yield* ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer));
+    yield* replaceWith(store, threadId, first, Effect.void);
+
+    const lines = yield* captureLogs(
+      Effect.gen(function* () {
+        // The new extras are written, then the disk starts failing as the commit fails.
+        const error = yield* replaceWith(
+          store,
+          threadId,
+          second,
+          Effect.sync(() => {
+            failing = true;
+          }).pipe(Effect.andThen(Effect.fail("refused" as const))),
+        ).pipe(Effect.flip);
+        assert.equal(error, "refused");
+      }),
+    );
+    const logged = lines.join("\n");
+    assert.include(logged, "orchestration-v2.thread-session-extras-restore-failed");
+    assert.notInclude(logged, "Bearer first-token");
+  }),
+);
+
+it.effect("makes a read wait for the replacement of the same thread", () =>
+  Effect.gen(function* () {
+    const store = yield* openStore;
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const commit = Deferred.succeed(entered, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+    );
+    const replacing = yield* Effect.forkChild(replaceWith(store, threadId, first, commit));
+    yield* Deferred.await(entered);
+    const reading = yield* Effect.forkChild(store.read(threadId));
+    yield* Effect.yieldNow;
+    yield* Effect.yieldNow;
+    // The new extras are stored, but the thread has not recorded them: the read must not see them.
+    assert.isUndefined(reading.pollUnsafe());
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(replacing);
+    assert.deepEqual(yield* Fiber.join(reading), Option.some(first));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("tells stored bytes that cannot be decoded from none and from readable extras", () =>
+  Effect.gen(function* () {
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const name = `thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`;
+    const store = yield* ThreadSessionExtras.make;
+    assert.isFalse(yield* store.isUndecodable(threadId));
+    yield* replaceWith(store, threadId, first, Effect.void);
+    assert.isFalse(yield* store.isUndecodable(threadId));
+    yield* secrets.set(name, new TextEncoder().encode("{not json"));
+    assert.isTrue(yield* store.isUndecodable(threadId));
+  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
+);
+
+const settleInput = {
+  commandId: CommandId.make("command:settle"),
+  threadId,
+  runId: RunId.make("run:settle"),
+};
+
+const settleHarness = () => {
+  const calls: Array<string> = [];
+  const notices: Array<unknown> = [];
+  const layer = Layer.mergeAll(
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      dispatch: (command) =>
+        Effect.sync(() => {
+          calls.push(`dispatch:${command.type}`);
+          return {} as never;
+        }),
+    }),
+    Layer.mock(EventSink.EventSinkV2)({
+      write: (input) =>
+        Effect.sync(() => {
+          calls.push("notice");
+          notices.push(...input.events);
+          return [];
+        }),
+    }),
+    IdAllocator.layer,
+  );
+  return { calls, notices, layer };
+};
+
+it.effect("settles unreadable extras: clears the flag, warns the run, then drops the bytes", () =>
+  Effect.gen(function* () {
+    const secrets = memorySecrets();
+    const name = `thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`;
+    secrets.entries.set(name, new TextEncoder().encode("{not json"));
+    const store = yield* ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer));
+    const harness = settleHarness();
+    const settle = ThreadSessionExtras.settleUndecodableSessionExtras(settleInput).pipe(
+      Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, store),
+      Effect.provide(harness.layer),
+    );
+
+    yield* settle;
+    assert.deepEqual(harness.calls, ["dispatch:thread.session-extras.record", "notice"]);
+    const notice = harness.notices[0] as {
+      type: string;
+      runId: string;
+      payload: { type: string; level: string };
+    };
+    assert.equal(notice.type, "turn-item.updated");
+    assert.equal(notice.runId, settleInput.runId);
+    assert.equal(notice.payload.type, "system_notice");
+    assert.equal(notice.payload.level, "warning");
+    // The bytes are gone, so a second start finds nothing to settle.
+    assert.isFalse(secrets.entries.has(name));
+    yield* settle;
+    assert.lengthOf(harness.calls, 2);
+  }),
+);
+
+it.effect("leaves readable extras and threads without extras alone when settling", () =>
+  Effect.gen(function* () {
+    const secrets = memorySecrets();
+    const store = yield* ThreadSessionExtras.make.pipe(Effect.provide(secrets.layer));
+    const harness = settleHarness();
+    const settle = ThreadSessionExtras.settleUndecodableSessionExtras(settleInput).pipe(
+      Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, store),
+      Effect.provide(harness.layer),
+    );
+    yield* settle;
+    yield* replaceWith(store, threadId, first, Effect.void);
+    yield* settle;
+    assert.deepEqual(harness.calls, []);
+    assert.deepEqual(yield* store.read(threadId), Option.some(first));
+  }),
 );

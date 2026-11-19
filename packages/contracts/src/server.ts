@@ -723,8 +723,13 @@ export const ServerConfig = Schema.Struct({
   threadResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
   /** Send window fields only when advertised. */
   threadSnapshotPagination: Schema.optionalKey(Schema.Boolean),
-  /** `launchThread` takes `sessionExtras` and `orchestration.setThreadSessionExtras` takes them for an existing thread. Older servers drop the field silently and reject the command. */
-  threadSessionExtras: Schema.optionalKey(Schema.Boolean),
+  /**
+   * `launchThread` takes `sessionExtras` and `orchestration.setThreadSessionExtras` takes them for
+   * an existing thread. Older servers drop the field silently and have no such method; a client
+   * that sent the removed `thread.session-extras.set` command sees no flag on a server that
+   * refuses it.
+   */
+  threadSessionExtrasRpc: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   /** Settings patches may carry `secretProviders`; older servers drop the key without an error. */

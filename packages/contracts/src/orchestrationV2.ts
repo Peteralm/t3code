@@ -3970,7 +3970,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       attachments: Schema.Array(ChatAttachment),
     }),
   ),
-  /** Send only to servers that advertise `threadSessionExtras`; older servers drop it. */
+  /** Send only to servers that advertise `threadSessionExtrasRpc`; older servers drop it. */
   sessionExtras: Schema.optional(ThreadSessionExtras),
 });
 export type OrchestrationV2ThreadLaunchInput = typeof OrchestrationV2ThreadLaunchInput.Type;
@@ -3992,7 +3992,7 @@ export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2Dispatc
 /**
  * Replaces the thread's session extras; an empty value clears them. The only way a client sets them
  * on an existing thread (`launchThread` takes them for a new one). Send only to servers that
- * advertise `threadSessionExtras`.
+ * advertise `threadSessionExtrasRpc`.
  */
 export const OrchestrationV2SetThreadSessionExtrasInput = Schema.Struct({
   commandId: CommandId,

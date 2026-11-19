@@ -152,6 +152,7 @@ function layerProjectionStore(
       getThreadTitles: () => Effect.die("unused getThreadTitles"),
       getThreadLinkMetadata: () => Effect.die("unused getThreadLinkMetadata"),
       findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
+      findThreadIdsGroupedUnder: () => Effect.die("unused findThreadIdsGroupedUnder"),
       getThread: () => Effect.die("unused getThread"),
       findThread: () => Effect.die("unused findThread"),
       getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
@@ -516,7 +517,7 @@ it.effect("applies the thread's stored session extras to its live provider sessi
     yield* Effect.gen(function* () {
       const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
       const store = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
-      yield* store.replace(threadId, extras, Effect.void);
+      yield* store.replace(threadId, extras, Effect.void, Effect.succeed(false));
       yield* control.applySessionExtras({ threadId });
       yield* store.remove(threadId);
       yield* control.applySessionExtras({ threadId });

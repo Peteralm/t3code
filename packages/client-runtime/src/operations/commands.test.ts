@@ -47,6 +47,7 @@ import {
   interruptThreadTurn,
   revertThreadCheckpoint,
   resumeThreadQueue,
+  setThreadSessionExtras,
   startThreadTurn,
 } from "./commands.ts";
 
@@ -72,6 +73,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly commands: OrchestrationV2Command[];
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
+  readonly sessionExtrasSets?: unknown[];
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
@@ -97,6 +99,11 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
           projection: input.projection ?? v2Projection,
           resumed: false,
         };
+      }),
+    [ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras]: (setInput: unknown) =>
+      Effect.sync(() => {
+        input.sessionExtrasSets?.push(setInput);
+        return { sequence: 9 };
       }),
     [WS_METHODS.projectsMutate]: (mutation: ProjectMutation) =>
       Effect.sync(() => {
@@ -179,6 +186,38 @@ describe("V2 environment commands", () => {
       expect(commands).toEqual([
         { type: "thread.archive", commandId: "queued-command", threadId: "thread-1" },
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("sets session extras through their own method, never as a command", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const sessionExtrasSets: unknown[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [], sessionExtrasSets });
+      const sessionExtras = {
+        mcpServers: [
+          {
+            name: "openbot",
+            type: "http" as const,
+            url: "http://127.0.0.1:4310/mcp",
+            headers: { Authorization: "Bearer token" },
+          },
+        ],
+        appendSystemPrompt: "PINEAPPLE",
+      };
+
+      const result = yield* setThreadSessionExtras({
+        commandId: CommandId.make("set-extras"),
+        threadId: ThreadId.make("thread-1"),
+        sessionExtras,
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(result).toEqual({ sequence: 9 });
+      expect(sessionExtrasSets).toEqual([
+        { commandId: "set-extras", threadId: "thread-1", sessionExtras },
+      ]);
+      // The credential headers never enter the command channel.
+      expect(commands).toEqual([]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

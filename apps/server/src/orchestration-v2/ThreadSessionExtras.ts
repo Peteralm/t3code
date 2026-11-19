@@ -4,12 +4,15 @@
 import {
   type CommandId,
   type ProviderInstanceId,
+  type RunId,
   type ThreadId,
   ThreadSessionExtras,
   threadSessionExtrasAreSet,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -17,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as EventSink from "./EventSink.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -93,19 +97,27 @@ const canonical = (extras: ThreadSessionExtras) =>
 export class ThreadSessionExtrasStore extends Context.Service<
   ThreadSessionExtrasStore,
   {
-    /** Stored extras that no longer decode count as none: nothing can use them. */
+    /**
+     * Stored extras that no longer decode count as none: nothing can use them. Reads wait for a
+     * replacement of the same thread, so none sees the new extras before the thread records them.
+     */
     readonly read: (
       threadId: ThreadId,
     ) => Effect.Effect<Option.Option<ThreadSessionExtras>, ThreadSessionExtrasStoreError>;
+    /** Whether the thread has stored bytes that no longer decode. */
+    readonly isUndecodable: (
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, ThreadSessionExtrasStoreError>;
     /**
-     * Stores `extras` (empty removes them), then runs `commit`, which records the change. Both run
-     * to completion once begun, and a failed commit restores the old extras. Equal extras run no
-     * `commit` and answer none. One replacement per thread runs at a time.
+     * Stores `extras` (empty removes them), then runs `commit`, which records the change. A failed
+     * commit restores the old extras unless `wasRecorded` answers true, because the thread then
+     * already says it has the new ones. Equal extras run no `commit` and answer none.
      */
     readonly replace: <A, E, R>(
       threadId: ThreadId,
       extras: ThreadSessionExtras,
       commit: Effect.Effect<A, E, R>,
+      wasRecorded: Effect.Effect<boolean>,
     ) => Effect.Effect<Option.Option<A>, E | ThreadSessionExtrasStoreError, R>;
     readonly remove: (threadId: ThreadId) => Effect.Effect<void, ThreadSessionExtrasStoreError>;
   }
@@ -139,7 +151,25 @@ export const make = Effect.gen(function* () {
   });
 
   const read = Effect.fn("ThreadSessionExtrasStore.read")(function* (threadId: ThreadId) {
-    return yield* decodeRaw(threadId, yield* readRaw(threadId));
+    return yield* locks.withLock(
+      threadId,
+      Effect.gen(function* () {
+        return yield* decodeRaw(threadId, yield* readRaw(threadId));
+      }),
+    );
+  });
+
+  const isUndecodable = Effect.fn("ThreadSessionExtrasStore.isUndecodable")(function* (
+    threadId: ThreadId,
+  ) {
+    return yield* locks.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const raw = yield* readRaw(threadId);
+        if (Option.isNone(raw)) return false;
+        return Option.isNone(yield* decodeRaw(threadId, raw));
+      }),
+    );
   });
 
   const writeRaw = (threadId: ThreadId, raw: Option.Option<Uint8Array>) =>
@@ -167,6 +197,7 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     extras: ThreadSessionExtras,
     commit: Effect.Effect<A, E, R>,
+    wasRecorded: Effect.Effect<boolean>,
   ) {
     return yield* locks.withLock(
       threadId,
@@ -189,7 +220,16 @@ export const make = Effect.gen(function* () {
             yield* write(threadId, extras);
             const committed = yield* Effect.exit(commit);
             if (Exit.isFailure(committed)) {
-              yield* writeRaw(threadId, previousRaw).pipe(Effect.ignore);
+              if (!(yield* wasRecorded)) {
+                yield* writeRaw(threadId, previousRaw).pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning(
+                      "orchestration-v2.thread-session-extras-restore-failed: the failed set could not put the previous extras back, so the stored extras may differ from what the thread recorded.",
+                      { threadId, operation: error.operation },
+                    ),
+                  ),
+                );
+              }
               return yield* Effect.failCause(committed.cause);
             }
             return Option.some(committed.value);
@@ -203,7 +243,7 @@ export const make = Effect.gen(function* () {
     yield* locks.withLock(threadId, writeRaw(threadId, Option.none()));
   });
 
-  return ThreadSessionExtrasStore.of({ read, replace, remove });
+  return ThreadSessionExtrasStore.of({ read, isUndecodable, replace, remove });
 });
 
 export const layer = Layer.effect(ThreadSessionExtrasStore, make);
@@ -255,8 +295,76 @@ export const setSessionExtras = Effect.fn("ThreadSessionExtras.setSessionExtras"
     }
   }
   const store = yield* ThreadSessionExtrasStore;
-  return yield* store.replace(input.threadId, input.sessionExtras, threads.dispatch(record));
+  return yield* store.replace(
+    input.threadId,
+    input.sessionExtras,
+    threads.dispatch(record),
+    threads.hasReceipt(input.commandId),
+  );
 });
 
 export type SetSessionExtrasResult = Option.Option<Orchestrator.OrchestratorV2DispatchResult>;
 export type SetSessionExtrasError = Effect.Error<ReturnType<typeof setSessionExtras>>;
+
+/**
+ * Before a run starts: stored extras that no longer decode would run the turn without them while
+ * the thread still says it has them. This clears the thread's flag, puts a warning on the run, and
+ * drops the unreadable bytes, in that order so an interrupted attempt repeats from where it
+ * stopped. Every step is idempotent, and a thread whose extras decode is untouched.
+ */
+export const settleUndecodableSessionExtras = Effect.fn(
+  "ThreadSessionExtras.settleUndecodableSessionExtras",
+)(function* (input: {
+  readonly commandId: CommandId;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+}) {
+  const store = yield* ThreadSessionExtrasStore;
+  if (!(yield* store.isUndecodable(input.threadId))) return;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const ids = yield* IdAllocator.IdAllocatorV2;
+  yield* threads.dispatch({
+    type: "thread.session-extras.record",
+    commandId: input.commandId,
+    threadId: input.threadId,
+    sessionExtrasSet: false,
+  });
+  const now = yield* DateTime.now;
+  yield* eventSink.write({
+    events: [
+      {
+        id: yield* ids.allocate.event({ threadId: input.threadId }),
+        type: "turn-item.updated",
+        threadId: input.threadId,
+        runId: input.runId,
+        occurredAt: now,
+        payload: {
+          id: ids.derive.runSignalTurnItem({
+            runId: input.runId,
+            signal: "session-extras-unreadable",
+          }),
+          threadId: input.threadId,
+          runId: input.runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          // EventSink allocates the real position, after the run's existing items.
+          ordinal: 0,
+          status: "completed",
+          title: "Session extras lost",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          level: "warning",
+          message:
+            "This thread's session extras (extra MCP servers and appended system prompt) could not be read, so this turn runs without them. Set them again to restore them.",
+        },
+      },
+    ],
+  });
+  yield* store.remove(input.threadId);
+});

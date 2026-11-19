@@ -47,6 +47,7 @@ import {
   revertThreadCheckpoint,
   setThreadInteractionMode,
   setThreadRuntimeMode,
+  setThreadSessionExtras,
   pinThread,
   reorderPinnedThread,
   reorderActiveThread,
@@ -304,6 +305,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     unlinkIssue: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:unlink-issue",
       execute: unlinkThreadIssue,
+      scheduler,
+      concurrency,
+    }),
+    setSessionExtras: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-session-extras",
+      execute: setThreadSessionExtras,
       scheduler,
       concurrency,
     }),

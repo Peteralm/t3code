@@ -663,6 +663,17 @@ export const probeClaudeCliVersion = Effect.fn("probeClaudeCliVersion")(function
   return parseCliVersionResult(probe.success.value);
 });
 
+/** The provider snapshot's version, or the binary's own while the first probe has not landed. */
+export const claudeCliVersionOrProbe = (
+  snapshotVersion: Effect.Effect<string | null>,
+  probe: Effect.Effect<string | null>,
+): Effect.Effect<string | null> =>
+  Effect.filterOrElse(
+    snapshotVersion,
+    (version) => version !== null,
+    () => probe,
+  );
+
 export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnapshot")(function* (
   claudeSettings: ClaudeSettings,
   machineSnapshot: ServerProvider,

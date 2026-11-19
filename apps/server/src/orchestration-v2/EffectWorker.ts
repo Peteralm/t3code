@@ -22,7 +22,10 @@ import {
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ThreadSessionExtras from "./ThreadSessionExtras.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -100,6 +103,9 @@ export const layerExecutor: Layer.Layer<
   | RuntimeRequestService.RuntimeRequestServiceV2
   | ThreadTitleRegenerationService.ThreadTitleRegenerationService
   | ThreadManagementService.ThreadManagementService
+  | ThreadSessionExtras.ThreadSessionExtrasStore
+  | EventSink.EventSinkV2
+  | IdAllocator.IdAllocatorV2
   | ProjectionStore.ProjectionStoreV2
   | ServerSettings.ServerSettingsService
 > = Layer.effect(
@@ -115,14 +121,36 @@ export const layerExecutor: Layer.Layer<
     const threadTitleRegeneration =
       yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
     const threads = yield* ThreadManagementService.ThreadManagementService;
+    const sessionExtrasStore = yield* ThreadSessionExtras.ThreadSessionExtrasStore;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const settings = yield* ServerSettings.ServerSettingsService;
+    // The turn runs without unreadable extras either way; a failure here only leaves the notice and
+    // the flag for the next start.
+    const settleUndecodableExtras = (effect: EffectOutbox.OrchestrationEffectV2, runId: RunId) =>
+      ThreadSessionExtras.settleUndecodableSessionExtras({
+        commandId: CommandId.make(`${effect.id}:session-extras-unreadable`),
+        threadId: effect.threadId,
+        runId,
+      }).pipe(
+        Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, sessionExtrasStore),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.provideService(EventSink.EventSinkV2, eventSink),
+        Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+        Effect.ignoreCause({
+          log: true,
+          message: "Could not settle unreadable session extras before a run start.",
+        }),
+        Effect.annotateLogs({ threadId: effect.threadId, runId }),
+      );
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
       willRetry: boolean,
     ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
+      settleUndecodableExtras(effect, runId).pipe(
+        Effect.andThen(providerTurnStart.start({ threadId: effect.threadId, runId, willRetry })),
         Effect.catchCauseIf(
           (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
           (cause) =>

@@ -14,8 +14,10 @@ import {
   AuthSourceControlWriteScope,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  CommandId,
   EnvironmentId,
   EventId,
+  ORCHESTRATION_V2_WS_METHODS,
   GitManagerError,
   VcsProcessSpawnError,
   MessageId,
@@ -51,6 +53,7 @@ import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -140,6 +143,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadSessionExtras from "./orchestration-v2/ThreadSessionExtras.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
@@ -2626,4 +2630,139 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       ),
     ),
   ),
+);
+
+// `orchestration.setThreadSessionExtras`: a set answers with the sequence it recorded, a set that
+// changes nothing answers with the latest sequence, and a refused set reaches the client as a
+// dispatch error carrying the reason.
+const setThreadSessionExtrasExits = (
+  setSessionExtras: ThreadLaunchService.ThreadLaunchService["Service"]["setSessionExtras"],
+  latestSequence: number,
+) =>
+  Effect.gen(function* () {
+    const exits = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({ setSessionExtras }),
+      Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+        enqueueCommand: (effect) => effect,
+      }),
+      Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+        latestApplicationSequence: Effect.succeed(latestSequence),
+      }),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+    );
+    const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+      ...WS_RPC_SERVER_OPTIONS,
+      onFromServer: (response) =>
+        response._tag === "Exit" ? Queue.offer(exits, response.exit) : Effect.void,
+    }).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("session-extras-test"),
+            subject: "session-extras-test",
+            method: "browser-session-cookie",
+            scopes: [AuthOrchestrationOperateScope],
+          },
+          {},
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(
+          Layer.provide(services),
+          Layer.merge(RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+        ),
+      ),
+    );
+    const call = (id: string) =>
+      server
+        .write(0, {
+          _tag: "Request",
+          id: RpcMessage.RequestId(id),
+          tag: ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras,
+          payload: {
+            commandId: CommandId.make(`command:${id}`),
+            threadId: ThreadId.make("thread:session-extras"),
+            sessionExtras: { appendSystemPrompt: "PINEAPPLE" },
+          },
+          headers: Headers.empty,
+        })
+        .pipe(Effect.andThen(Queue.take(exits)));
+    return call;
+  });
+
+it.effect(
+  "setting session extras answers with the recorded sequence, or the latest when equal",
+  () =>
+    Effect.gen(function* () {
+      let recorded = true;
+      const call = yield* setThreadSessionExtrasExits(
+        () =>
+          Effect.succeed(
+            recorded
+              ? Option.some({ sequence: 7 } as unknown as Orchestrator.OrchestratorV2DispatchResult)
+              : Option.none<Orchestrator.OrchestratorV2DispatchResult>(),
+          ),
+        42,
+      );
+      const set = yield* call("set");
+      assert.deepEqual(Exit.isSuccess(set) ? set.value : set, { sequence: 7 });
+      recorded = false;
+      const unchanged = yield* call("unchanged");
+      assert.deepEqual(Exit.isSuccess(unchanged) ? unchanged.value : unchanged, { sequence: 42 });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "a refused set of session extras reaches the client as a dispatch error with the reason",
+  () =>
+    Effect.gen(function* () {
+      const call = yield* setThreadSessionExtrasExits(
+        () =>
+          Effect.fail(
+            new ThreadSessionExtras.ThreadSessionExtrasUnsupportedError({
+              instanceId: "codex",
+              driver: "codex",
+            }),
+          ),
+        42,
+      );
+      const exit = yield* call("refused");
+      assert.isTrue(Exit.isFailure(exit));
+      const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+      assert.equal((error as { _tag: string })._tag, "OrchestrationV2DispatchCommandError");
+      assert.equal(
+        (error as { commandType: string }).commandType,
+        ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras,
+      );
+      assert.equal(
+        (error as { message: string }).message,
+        "Session extras are supported only for Claude threads; provider codex cannot take them.",
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );
