@@ -365,6 +365,11 @@ const CLAUDE_BOOT_TIMEOUT = "5 minutes";
 // Claude can consume a subagent result before the launching turn ends, leaving
 // its notification with no native wake turn to answer the continuation.
 const CLAUDE_WAKE_TURN_START_DEADLINE = "2 minutes";
+// A wake turn runs in Claude before T3 attaches the continuation run that owns
+// it. An approval asked in that gap waits this long for the run to attach.
+const CLAUDE_WAKE_APPROVAL_WAIT_MS = 30_000;
+const CLAUDE_WAKE_APPROVAL_GRACE_MS = 2_000;
+const CLAUDE_WAKE_APPROVAL_POLL = "100 millis";
 // Claude Code flushes transcript writes every 100 ms, so a workflow member's
 // reply can land after the progress frame that settles it. Its transcript
 // stays the source of its answer this long after it settles.
@@ -5981,6 +5986,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const subagentToolCalls = new Map<string, ActiveClaudeToolCall>();
         const pendingSubagentLaunchesByToolUseId = new Map<string, PendingClaudeSubagentLaunch>();
         const settledTurnByNativeThread = new Map<string, ActiveClaudeTurnContext>();
+        // A running subagent stays with the run that launched it, and that run keeps ingesting
+        // its events after a later run settles, so its approvals need that run's context.
+        const settledTurnsByRunId = new Map<RunId, ActiveClaudeTurnContext>();
         const subagentStopOutcomes = new Map<
           string,
           Deferred.Deferred<ProviderAdapter.ProviderAdapterV2SubagentOutcome>
@@ -9623,8 +9631,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* Ref.update(activeTurn, (current) =>
             current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
+          const runningSubagentRunIds = new Set(
+            [...(yield* Ref.get(sessionSubagentsByTaskId)).values()].flatMap((subagent) =>
+              subagent.task.status === "running" && subagent.task.runId !== null
+                ? [subagent.task.runId]
+                : [],
+            ),
+          );
+          for (const [runId, settled] of settledTurnsByRunId) {
+            if (
+              settled.nativeThreadId === input.context.nativeThreadId &&
+              (runId === input.context.input.runId || !runningSubagentRunIds.has(runId))
+            ) {
+              settledTurnsByRunId.delete(runId);
+            }
+          }
           if (input.status === "completed") {
             settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
+            settledTurnsByRunId.set(input.context.input.runId, input.context);
           } else {
             settledTurnByNativeThread.delete(input.context.nativeThreadId);
           }
@@ -12204,13 +12228,81 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* handleRoutedSdkMessage(input);
         });
 
+        // The continuation for a wake turn is requested before its run attaches, and the
+        // request is cleared only after attachTurn, so a pending request means a turn is coming.
+        // The request is offered while the wake's root frames are handled, which can trail
+        // the approval by a moment, so a root approval with no request yet waits a short grace.
+        const awaitWakeContinuationTurn = Effect.fnUntraced(function* (graceMs: number) {
+          const startedAt = yield* Clock.currentTimeMillis;
+          while (true) {
+            const context = yield* Ref.get(activeTurn);
+            if (context !== null) return context;
+            const elapsed = (yield* Clock.currentTimeMillis) - startedAt;
+            const pending = [...(yield* Ref.get(requestedContinuations)).values()].some(
+              (latch) => latch.retired === null,
+            );
+            if (elapsed >= (pending ? CLAUDE_WAKE_APPROVAL_WAIT_MS : graceMs)) return null;
+            yield* Effect.sleep(CLAUDE_WAKE_APPROVAL_POLL);
+          }
+        });
+
+        // The settled turn of the run that launched a still-running subagent of this live query.
+        const settledSubagentTurn = Effect.fnUntraced(function* (
+          callbackOptions: Parameters<CanUseTool>[2],
+          owningQueryClosed: Deferred.Deferred<void, never> | undefined,
+        ) {
+          if (callbackOptions.signal.aborted) return null;
+          const live = yield* Ref.get(queryContext);
+          if (live === null || live.stopping || live.closed !== owningQueryClosed) return null;
+          const owners = [...(yield* Ref.get(sessionSubagentsByTaskId))].flatMap(
+            ([taskId, subagent]) => {
+              const owner =
+                subagent.task.runId === null
+                  ? undefined
+                  : settledTurnsByRunId.get(subagent.task.runId);
+              return (callbackOptions.agentID === undefined ||
+                callbackOptions.agentID === taskId) &&
+                subagent.task.status === "running" &&
+                !live.subagentsFromEarlierProcesses.has(subagent) &&
+                owner?.nativeThreadId === live.nativeThreadId
+                ? [owner]
+                : [];
+            },
+          );
+          const latest = settledTurnByNativeThread.get(live.nativeThreadId);
+          return owners.find((owner) => owner === latest) ?? owners[0] ?? null;
+        });
+
         const canUseToolEffect = Effect.fn("ClaudeAdapterV2.canUseTool")(function* (
           toolName: Parameters<CanUseTool>[0],
           toolInput: Parameters<CanUseTool>[1],
           callbackOptions: Parameters<CanUseTool>[2],
-          options?: { readonly startToolCall?: boolean },
+          options?: {
+            readonly startToolCall?: boolean;
+            readonly owningQueryClosed?: Deferred.Deferred<void, never>;
+          },
         ) {
-          const context = yield* Ref.get(activeTurn);
+          // Outside a turn, a subagent request (agentID) belongs to the settled run that
+          // launched it; a root request waits for its wake continuation run, then falls
+          // back to a subagent's run for SDKs that send no agentID.
+          let context = yield* Ref.get(activeTurn);
+          let settled = false;
+          if (context === null) {
+            const fromSubagent = callbackOptions.agentID !== undefined;
+            if (fromSubagent) {
+              context = yield* settledSubagentTurn(callbackOptions, options?.owningQueryClosed);
+              settled = context !== null;
+            }
+            if (context === null) {
+              context = yield* awaitWakeContinuationTurn(
+                fromSubagent ? 0 : CLAUDE_WAKE_APPROVAL_GRACE_MS,
+              );
+            }
+            if (context === null && !fromSubagent) {
+              context = yield* settledSubagentTurn(callbackOptions, options?.owningQueryClosed);
+              settled = context !== null;
+            }
+          }
           if (context === null) {
             return {
               behavior: "deny",
@@ -12222,7 +12314,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const nativeRequestId = callbackOptions.toolUseID;
           const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
           const heldForEcho = context.heldRootFrames.length > 0;
-          const startToolCall = toolName !== "Agent" && options?.startToolCall !== false;
+          // A settled run has no tool node for this call, so its request hangs under the run's root.
+          const startToolCall =
+            toolName !== "Agent" && options?.startToolCall !== false && !settled;
+          const parentNodeId =
+            options?.startToolCall === false ||
+            (settled && findToolCall(context, nativeRequestId) === undefined)
+              ? context.input.rootNodeId
+              : undefined;
           if (toolName === "Agent") {
             rememberClaudeSubagentLaunch(
               modelCatalog,
@@ -12266,10 +12365,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context,
               nativeItemId: nativeRequestId,
               nativeRequestId,
-              // No tool node exists for a control request to hang under.
-              ...(options?.startToolCall === false
-                ? { parentNodeId: context.input.rootNodeId }
-                : {}),
+              // No tool node exists for a control request or a settled run's call to hang under.
+              ...(parentNodeId === undefined ? {} : { parentNodeId }),
               requestKind: "user_input",
               questions,
             });
@@ -12406,6 +12503,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeRequestId,
             requestKind,
             prompt,
+            ...(parentNodeId === undefined ? {} : { parentNodeId }),
             presentation: claudeApprovalPresentation({
               permissionMode: context.queryPolicy.permissionMode,
               prompt,
@@ -12468,9 +12566,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { suggestions: callbackOptions.suggestions }),
           });
         });
-
-        const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
-          runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
 
         const onElicitationEffect = Effect.fn("ClaudeAdapterV2.onElicitation")(function* (
           request: ElicitationRequest,
@@ -12901,6 +12996,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+          const closed = yield* Deferred.make<void, never>();
           const queryOptions = makeClaudeQueryOptions({
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
@@ -12939,7 +13035,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : {
                   allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
                 }),
-            canUseTool,
+            canUseTool: (toolName, toolInput, callbackOptions) =>
+              runPromise(
+                canUseToolEffect(toolName, toolInput, callbackOptions, {
+                  owningQueryClosed: closed,
+                }),
+              ),
             onUserDialog,
             onElicitation,
             onStop,
@@ -12990,7 +13091,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
             status: "active",
           });
-          const closed = yield* Deferred.make<void, never>();
           const context: ClaudeLiveQueryContext = {
             queryPolicy,
             nativeThreadId,
