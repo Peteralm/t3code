@@ -11,15 +11,17 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { ThreadGroupRefusedError } from "./ThreadGroupInvariant.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
-  Layer.provide(Sqlite.layerMemory),
+  Layer.provideMerge(Sqlite.layerMemory),
 );
 
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
@@ -353,5 +355,81 @@ it.effect("writes the second of two threads grouped under each other in one writ
       ThreadId.make("b"),
     );
     assert.isNull((yield* projections.getThread(ThreadId.make("b"))).groupedUnderThreadId ?? null);
+  }).pipe(Effect.provide(layer)),
+);
+
+const regroupCommand = (
+  commandType: string,
+  thread: OrchestrationV2AppThread,
+  now: DateTime.Utc,
+  commandId = "regroup",
+) => ({
+  commandId: CommandId.make(commandId),
+  commandType,
+  threadId: thread.id,
+  acceptedAt: now,
+  effects: [],
+  events: [threadEvent("thread.metadata-updated", thread, now)],
+});
+
+it.effect("fails a command that asks for a group the write cannot keep, and keeps nothing", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const a = makeThread("a", "project-a", now);
+    const target = makeThread("target", "project-b", now);
+    yield* sink.write({
+      events: [threadEvent("thread.created", a, now), threadEvent("thread.created", target, now)],
+    });
+    const asked = { ...a, groupedUnderThreadId: target.id };
+
+    const refused = yield* sink
+      .commitCommand(regroupCommand("thread.metadata.update", asked, now))
+      .pipe(Effect.flip);
+    assert.instanceOf(refused.cause, ThreadGroupRefusedError);
+    assert.equal((refused.cause as ThreadGroupRefusedError).reason, "another-project");
+    assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
+
+    // The refusal left no receipt, so the same command id can still be used.
+    const retried = yield* sink.commitCommand(regroupCommand("thread.metadata.update", a, now));
+    assert.isTrue(retried.committed);
+
+    // A command that did not ask for the group (a fork inherits it) is fixed quietly.
+    const inherited = yield* sink.commitCommand(
+      regroupCommand("thread.fork", asked, now, "inherit"),
+    );
+    assert.isTrue(inherited.committed);
+    assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("does not fail an update that leaves an old bad group as it was", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const a = makeThread("a", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", a, now),
+        threadEvent("thread.created", makeThread("target", "project-b", now), now),
+      ],
+    });
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.groupedUnderThreadId', 'target')
+      WHERE thread_id = 'a'
+    `;
+    const stale = yield* projections.getThread(a.id);
+    assert.equal(stale.groupedUnderThreadId, ThreadId.make("target"));
+    const renamed = yield* sink.commitCommand(
+      regroupCommand("thread.metadata.update", { ...stale, title: "Renamed" }, now),
+    );
+    assert.isTrue(renamed.committed);
+    const after = yield* projections.getThread(a.id);
+    assert.equal(after.title, "Renamed");
+    assert.isNull(after.groupedUnderThreadId ?? null);
   }).pipe(Effect.provide(layer)),
 );

@@ -38,6 +38,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeThreadGroupInvariant } from "./ThreadGroupInvariant.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -274,6 +275,7 @@ const layerBase: Layer.Layer<
   | CommandReceiptStore.CommandReceiptStoreV2
   | EffectOutbox.EffectOutboxV2
   | EventStore.EventStoreV2
+  | IdAllocator.IdAllocatorV2
   | ProjectionStore.ProjectionStoreV2
   | ProjectStore.ProjectStoreV2
   | SqlClient.SqlClient
@@ -285,6 +287,7 @@ const layerBase: Layer.Layer<
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventStore = yield* EventStore.EventStoreV2;
+    const ids = yield* IdAllocator.IdAllocatorV2;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -397,9 +400,14 @@ const layerBase: Layer.Layer<
         });
       });
 
-    const threadGroups = makeThreadGroupInvariant(projectionStore);
+    const threadGroups = makeThreadGroupInvariant(projectionStore, (threadId) =>
+      ids.allocate.event({ threadId }),
+    );
 
-    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+    const normalizeEvents = (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      options?: { readonly refuseGroupOf?: ThreadId },
+    ) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -419,7 +427,7 @@ const layerBase: Layer.Layer<
                 .pipe(Effect.map((payload) => ({ ...event, payload })))
             : Effect.succeed(event),
         { concurrency: 1 },
-      ).pipe(Effect.flatMap(threadGroups.enforce));
+      ).pipe(Effect.flatMap((normalized) => threadGroups.enforce(normalized, options)));
     };
 
     // The enclosing write or commit span already traces this projection bookkeeping.
@@ -837,10 +845,14 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
+          // These commands name the group they want, so a group the write drops is their failure.
+          const asksForGroup =
+            input.commandType === "thread.create" || input.commandType === "thread.metadata.update";
           const normalized = yield* normalizeEvents(
             runId === undefined
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+            asksForGroup ? { refuseGroupOf: input.threadId } : undefined,
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
@@ -1330,6 +1342,7 @@ export const layer: Layer.Layer<
       EffectOutbox.layer,
       ProjectStore.layer,
       TurnItemPositionStore.layer,
+      IdAllocator.layer,
     ),
   ),
 );

@@ -1,12 +1,13 @@
 import {
-  EventId,
+  type EventId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type ProjectId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
-import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import type { IdAllocatorV2Error } from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
@@ -27,6 +28,22 @@ const ungrouped = (event: ThreadRowEvent): ThreadRowEvent => ({
   payload: { ...event.payload, groupedUnderThreadId: null },
 });
 
+/** A command asked for a group the write could not keep. */
+export class ThreadGroupRefusedError extends Schema.TaggedError<ThreadGroupRefusedError>()(
+  "ThreadGroupRefusedError",
+  {
+    threadId: ThreadId,
+    groupedUnderThreadId: ThreadId,
+    reason: Schema.Literals(["another-project", "loop"]),
+  },
+) {
+  override get message(): string {
+    return this.reason === "loop"
+      ? `Thread ${this.groupedUnderThreadId} already sits under thread ${this.threadId}, so grouping them would make a loop.`
+      : `Thread ${this.groupedUnderThreadId} belongs to another project, so thread ${this.threadId} cannot be grouped under it.`;
+  }
+}
+
 /**
  * Keeps groups well formed for every write, inside the one-at-a-time write transaction: no group
  * across projects, no loop (chains are fine). An offending row is written ungrouped, and a thread
@@ -40,8 +57,14 @@ export const makeThreadGroupInvariant = (
     | "findThreadIdsGroupedUnder"
     | "getThreadLinkMetadata"
   >,
+  allocateEventId: (threadId: ThreadId) => Effect.Effect<EventId, IdAllocatorV2Error>,
 ) => {
-  const enforce = Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2DomainEvent>) {
+  // `refuseGroupOf` is the thread whose group the command asked for: if that group is dropped,
+  // the write fails instead, so the caller learns it. Other rows are fixed quietly.
+  const enforce = Effect.fnUntraced(function* (
+    events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    options: { readonly refuseGroupOf?: ThreadId } = {},
+  ) {
     const rowEvents = events.filter(isThreadRowEvent);
     if (rowEvents.length === 0) return events;
 
@@ -88,11 +111,27 @@ export const makeThreadGroupInvariant = (
       }
       const { id: threadId, groupedUnderThreadId: groupId, projectId } = event.payload;
       const groupProjectId = groupId == null ? undefined : projectOf.get(groupId);
-      const otherProject = groupProjectId !== undefined && groupProjectId !== projectId;
-      const row =
-        otherProject || (groupId != null && (yield* chainReaches(groupId, threadId)))
-          ? ungrouped(event)
-          : event;
+      const reason =
+        groupId == null
+          ? null
+          : groupProjectId !== undefined && groupProjectId !== projectId
+            ? ("another-project" as const)
+            : (yield* chainReaches(groupId, threadId))
+              ? ("loop" as const)
+              : null;
+      if (reason !== null && groupId != null && threadId === options.refuseGroupOf) {
+        const previous = groupOf.has(threadId)
+          ? groupOf.get(threadId)
+          : yield* projectionStore.findGroupedUnderThreadId(threadId);
+        if (previous !== groupId) {
+          return yield* new ThreadGroupRefusedError({
+            threadId,
+            groupedUnderThreadId: groupId,
+            reason,
+          });
+        }
+      }
+      const row = reason === null ? event : ungrouped(event);
       written.push(row);
       writtenIndex.set(threadId, written.length - 1);
       groupOf.set(threadId, row.payload.groupedUnderThreadId ?? null);
@@ -118,9 +157,8 @@ export const makeThreadGroupInvariant = (
         if (child.projectId === projectId) continue;
         releasedIds.add(childId);
         groupOf.set(childId, null);
-        const uuid = yield* randomUuidV4;
         released.push({
-          id: EventId.make(`event:thread:${encodeURIComponent(childId)}:${uuid}`),
+          id: yield* allocateEventId(childId),
           type: "thread.metadata-updated",
           threadId: childId,
           providerInstanceId: child.providerInstanceId,

@@ -101,6 +101,7 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadSessionExtrasMemory from "./testkit/ThreadSessionExtrasMemory.ts";
@@ -1286,7 +1287,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     }).pipe(
       Effect.match({
         onSuccess: () => "done",
-        onFailure: (error) => ("cause" in error ? String(error.cause) : error._tag),
+        onFailure: (error) => userFacingDispatchErrorMessage(error) ?? error._tag,
       }),
     );
 
@@ -1370,7 +1371,10 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         yield* Deferred.succeed(release, undefined);
         return [yield* Fiber.join(firstUnderSecond), secondUnderFirst];
       }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
-      assert.deepEqual(outcomes, ["done", "done"]);
+      assert.deepEqual(outcomes, [
+        `Thread ${second} already sits under thread ${first}, so grouping them would make a loop.`,
+        "done",
+      ]);
 
       const groupOf = (threadId: ThreadId) =>
         projections
@@ -1383,7 +1387,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
   );
 
   it.effect(
-    "a thread joining a group that moved project meanwhile is written without a group",
+    "a thread joining a group that moved project meanwhile is refused, and stays ungrouped",
     () =>
       Effect.gen(function* () {
         const race = yield* groupMoveRace({
@@ -1398,42 +1402,44 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
               groupedUnderThreadId: mover,
             }),
         });
-        assert.equal(race.outcome, "done");
+        assert.equal(
+          race.outcome,
+          `Thread ${race.thread("mover")} belongs to another project, so thread ${race.thread("joiner")} cannot be grouped under it.`,
+        );
         const joiner = yield* race.projections.getThreadShell(race.thread("joiner"));
         assert.isNull(joiner?.groupedUnderThreadId ?? null);
       }),
   );
 
-  it.effect(
-    "a thread created into a group that moved project meanwhile starts without a group",
-    () =>
-      Effect.gen(function* () {
-        const race = yield* groupMoveRace({
-          name: "create",
-          setup: () => Effect.void,
-          pauseAt: pauseAfterReadingMover,
-          intrude: ({ mover, scratchProjectId, thread }) =>
-            dispatchOutcome({
-              type: "thread.create",
-              commandId: CommandId.make("group-race-create-join"),
-              createdBy: "agent",
-              creationSource: "mcp",
-              threadId: thread("spawned"),
-              projectId: scratchProjectId,
-              title: "spawned",
-              modelSelection,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              branch: null,
-              worktreePath: null,
-              groupedUnderThreadId: mover,
-            }),
-        });
-        assert.equal(race.outcome, "done");
-        const spawned = yield* race.projections.getThreadShell(race.thread("spawned"));
-        assert.equal(spawned?.projectId, race.scratchProjectId);
-        assert.isNull(spawned?.groupedUnderThreadId ?? null);
-      }),
+  it.effect("a thread created into a group that moved project meanwhile is refused", () =>
+    Effect.gen(function* () {
+      const race = yield* groupMoveRace({
+        name: "create",
+        setup: () => Effect.void,
+        pauseAt: pauseAfterReadingMover,
+        intrude: ({ mover, scratchProjectId, thread }) =>
+          dispatchOutcome({
+            type: "thread.create",
+            commandId: CommandId.make("group-race-create-join"),
+            createdBy: "agent",
+            creationSource: "mcp",
+            threadId: thread("spawned"),
+            projectId: scratchProjectId,
+            title: "spawned",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            groupedUnderThreadId: mover,
+          }),
+      });
+      assert.equal(
+        race.outcome,
+        `Thread ${race.thread("mover")} belongs to another project, so thread ${race.thread("spawned")} cannot be grouped under it.`,
+      );
+      assert.isNull(yield* race.projections.getThreadShell(race.thread("spawned")));
+    }),
   );
 
   it.effect(
