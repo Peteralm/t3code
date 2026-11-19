@@ -127,7 +127,7 @@ it.effect("runs the commit while the new extras are stored", () =>
       secrets.get(`thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`),
     );
     assert.isTrue(Option.isSome(Option.getOrThrow(seen)));
-  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
+  }).pipe(Effect.provide(ServerSecretStore.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("does nothing when the extras equal the stored ones, whatever the header order", () =>
@@ -176,7 +176,7 @@ it.effect("treats stored extras that no longer decode as none, and a set replace
       Option.some("set"),
     );
     assert.deepEqual(yield* store.read(threadId), Option.some(first));
-  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
+  }).pipe(Effect.provide(ServerSecretStore.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("restores damaged bytes byte for byte when orchestration refuses the change", () =>
@@ -190,7 +190,7 @@ it.effect("restores damaged bytes byte for byte when orchestration refuses the c
     const kept = yield* secrets.get(name);
     assert.isTrue(Option.isSome(kept));
     assert.equal(new TextDecoder().decode(Option.getOrThrow(kept)), "{not json");
-  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
+  }).pipe(Effect.provide(ServerSecretStore.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("finishes the write and the commit together when the caller is interrupted", () =>
@@ -408,7 +408,7 @@ it.effect("settles and drops stored bytes only when they cannot be decoded", () 
       .pipe(Effect.exit);
     assert.isTrue(Exit.isFailure(failed));
     assert.isTrue(Option.isSome(yield* secrets.get(name)));
-  }).pipe(Effect.provide(ServerSecretStore.layer), Effect.provide(layerTest)),
+  }).pipe(Effect.provide(ServerSecretStore.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
 const settleInput = {

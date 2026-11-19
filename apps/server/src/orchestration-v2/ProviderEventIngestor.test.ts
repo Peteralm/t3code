@@ -16,6 +16,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
@@ -23,8 +24,10 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2159,6 +2162,92 @@ layer("ProviderEventIngestorV2", (it) => {
         assert.equal((yield* projections.getThread(childId)).branch, branch);
         assert.equal(stored.length, 1);
         assert.equal(gitReads, 1);
+      }),
+  );
+
+  // The adapter builds a native subagent from the parent row its session was opened with.
+  it.effect(
+    "a native subagent built from a parent row that predates its group's move is ungrouped",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const groupCreated = yield* threadCreatedEvent(now);
+        if (groupCreated.type !== "thread.created") throw new Error("Expected thread fixture");
+        const group = groupCreated.payload;
+        const coordinatorId = ThreadId.make("grouped-coordinator");
+        const coordinator: OrchestrationV2AppThread = {
+          ...group,
+          id: coordinatorId,
+          title: "Coordinator",
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: coordinatorId,
+          },
+          groupedUnderThreadId: group.id,
+        };
+        yield* eventSink.write({
+          events: [
+            groupCreated,
+            {
+              id: yield* ids.allocate.event({ threadId: coordinatorId }),
+              type: "thread.created",
+              threadId: coordinatorId,
+              occurredAt: now,
+              payload: coordinator,
+            },
+          ],
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId: group.id }),
+              type: "thread.metadata-updated",
+              threadId: group.id,
+              occurredAt: now,
+              payload: { ...group, projectId: ProjectId.make("project-the-group-moved-to") },
+            },
+          ],
+        });
+        assert.isNull(
+          (yield* projections.getThread(coordinatorId)).groupedUnderThreadId ?? null,
+          "the move released the coordinator",
+        );
+
+        const childId = ids.derive.threadFromProviderThread({
+          driver: CODEX_DRIVER,
+          nativeThreadId: "subagent-of-a-moved-group",
+        });
+        const child = makeSubagentChildThread({
+          parentThread: coordinator,
+          childThreadId: childId,
+          parentNodeId: NodeId.make("subagent-of-a-moved-group-node"),
+          activeProviderThreadId: null,
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          title: "Inspect checkout",
+          now,
+          createdBy: "agent",
+          creationSource: "provider",
+        });
+        assert.equal(child.groupedUnderThreadId, group.id);
+        yield* ingestor.ingestNormalized({
+          providerSessionId: yield* ids.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId: coordinatorId,
+          }),
+          providerInstanceId: modelSelection.instanceId,
+          threadId: coordinatorId,
+          event: { type: "app_thread.created", driver: CODEX_DRIVER, appThread: child },
+        });
+        const stored = yield* projections.getThread(childId);
+        assert.equal(stored.lineage.relationshipToParent, "subagent");
+        assert.isNull(stored.groupedUnderThreadId ?? null);
       }),
   );
 

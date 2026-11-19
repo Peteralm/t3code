@@ -107,3 +107,192 @@ it.effect("rejects a planned fork whose source was deleted before it committed",
     assert.instanceOf(missing, ProjectionStore.ProjectionStoreThreadNotFoundError);
   }).pipe(Effect.provide(layer)),
 );
+
+const providerInstanceId = ProviderInstanceId.make("codex");
+
+const makeThread = (
+  id: string,
+  projectId: string,
+  now: DateTime.Utc,
+  groupedUnderThreadId?: string,
+): OrchestrationV2AppThread => {
+  const threadId = ThreadId.make(id);
+  return {
+    id: threadId,
+    projectId: ProjectId.make(projectId),
+    title: id,
+    createdBy: "user",
+    creationSource: "web",
+    providerInstanceId,
+    modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    ...(groupedUnderThreadId === undefined
+      ? {}
+      : { groupedUnderThreadId: ThreadId.make(groupedUnderThreadId) }),
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    lastVisitedAt: null,
+  };
+};
+
+const threadEvent = (
+  type: "thread.created" | "thread.metadata-updated",
+  thread: OrchestrationV2AppThread,
+  now: DateTime.Utc,
+) => ({
+  id: EventId.make(
+    `${type}:${thread.id}:${thread.projectId}:${thread.groupedUnderThreadId ?? "-"}`,
+  ),
+  type,
+  threadId: thread.id,
+  occurredAt: now,
+  payload: thread,
+});
+
+it.effect("writes a thread without a group when its group sits in another project", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [threadEvent("thread.created", makeThread("group", "project-a", now), now)],
+    });
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", makeThread("elsewhere", "project-b", now, "group"), now),
+        threadEvent("thread.created", makeThread("beside", "project-a", now, "group"), now),
+      ],
+    });
+    assert.isNull(
+      (yield* projections.getThread(ThreadId.make("elsewhere"))).groupedUnderThreadId ?? null,
+    );
+    assert.equal(
+      (yield* projections.getThread(ThreadId.make("beside"))).groupedUnderThreadId,
+      ThreadId.make("group"),
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("releases the threads grouped under a thread that moves to another project", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const later = DateTime.add(now, { minutes: 5 });
+    const group = makeThread("group", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", group, now),
+        threadEvent("thread.created", makeThread("first", "project-a", now, "group"), now),
+        threadEvent("thread.created", makeThread("second", "project-a", now, "group"), now),
+        threadEvent("thread.created", makeThread("other", "project-a", now), now),
+      ],
+    });
+
+    const unrelated = yield* sink.write({
+      events: [threadEvent("thread.metadata-updated", { ...group, title: "Renamed" }, later)],
+    });
+    assert.equal(unrelated.length, 1);
+
+    const moved = yield* sink.write({
+      events: [
+        threadEvent(
+          "thread.metadata-updated",
+          { ...group, projectId: ProjectId.make("project-b") },
+          later,
+        ),
+      ],
+    });
+    assert.deepEqual(
+      moved.map((stored) => stored.event.threadId),
+      [ThreadId.make("group"), ThreadId.make("first"), ThreadId.make("second")],
+    );
+    for (const id of ["first", "second"]) {
+      const released = yield* projections.getThread(ThreadId.make(id));
+      assert.isNull(released.groupedUnderThreadId ?? null);
+      assert.equal(released.projectId, ProjectId.make("project-a"));
+      assert.isTrue(DateTime.Equivalence(released.updatedAt, now));
+    }
+    assert.equal((yield* projections.getThread(ThreadId.make("group"))).projectId, "project-b");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps the threads that move into the same project as their group", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const group = makeThread("group", "project-a", now);
+    const child = makeThread("child", "project-a", now, "group");
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", group, now),
+        threadEvent("thread.created", child, now),
+      ],
+    });
+    const written = yield* sink.write({
+      events: [
+        threadEvent(
+          "thread.metadata-updated",
+          { ...group, projectId: ProjectId.make("project-b") },
+          now,
+        ),
+        threadEvent(
+          "thread.metadata-updated",
+          { ...child, projectId: ProjectId.make("project-b") },
+          now,
+        ),
+      ],
+    });
+    assert.equal(written.length, 2);
+    const moved = yield* projections.getThread(ThreadId.make("child"));
+    assert.equal(moved.groupedUnderThreadId, ThreadId.make("group"));
+    assert.equal(moved.projectId, ProjectId.make("project-b"));
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("releases a thread grouped and moved in the same write, once", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const group = makeThread("group", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", group, now),
+        threadEvent("thread.created", makeThread("stored", "project-a", now, "group"), now),
+      ],
+    });
+    const written = yield* sink.write({
+      events: [
+        threadEvent("thread.created", makeThread("fresh", "project-a", now, "group"), now),
+        threadEvent(
+          "thread.metadata-updated",
+          { ...group, projectId: ProjectId.make("project-b") },
+          now,
+        ),
+        threadEvent(
+          "thread.metadata-updated",
+          { ...group, projectId: ProjectId.make("project-c") },
+          now,
+        ),
+      ],
+    });
+    assert.equal(written.length, 4);
+    for (const id of ["fresh", "stored"]) {
+      assert.isNull((yield* projections.getThread(ThreadId.make(id))).groupedUnderThreadId ?? null);
+    }
+  }).pipe(Effect.provide(layer)),
+);

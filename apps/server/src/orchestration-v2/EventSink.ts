@@ -38,6 +38,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { makeThreadGroupInvariant } from "./ThreadGroupInvariant.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -396,6 +397,8 @@ const layerBase: Layer.Layer<
         });
       });
 
+    const threadGroups = makeThreadGroupInvariant(projectionStore);
+
     const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
@@ -416,7 +419,7 @@ const layerBase: Layer.Layer<
                 .pipe(Effect.map((payload) => ({ ...event, payload })))
             : Effect.succeed(event),
         { concurrency: 1 },
-      );
+      ).pipe(Effect.flatMap(threadGroups.enforce));
     };
 
     // The enclosing write or commit span already traces this projection bookkeeping.

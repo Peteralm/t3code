@@ -1186,22 +1186,32 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     }),
   );
 
-  // The move pauses once it has listed the threads grouped under the mover. `intrude` then runs
-  // a command that would put a thread under the mover, and must wait for the move to finish.
-  const groupMoveRace = Effect.fnUntraced(function* (input: {
+  interface GroupRaceIds {
+    readonly mover: ThreadId;
+    readonly scratchProjectId: ProjectId;
+    readonly thread: (name: string) => ThreadId;
+    readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
+    readonly create: (
+      name: string,
+      options?: { readonly groupedUnderThreadId?: ThreadId; readonly worktreePath?: string },
+    ) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error, Orchestrator.OrchestratorV2>;
+  }
+
+  // The intruder reads what it builds from while the mover still sits in its old project, and
+  // stops there. The move then runs to the end, and the intruder carries on with what it read.
+  const groupMoveRace = Effect.fnUntraced(function* <A>(input: {
     readonly name: string;
-    readonly plain: ReadonlyArray<string>;
-    readonly grouped: ReadonlyArray<string>;
-    readonly intrude: (ids: {
-      readonly mover: ThreadId;
-      readonly scratchProjectId: ProjectId;
-      readonly thread: (name: string) => ThreadId;
-    }) => Effect.Effect<string, never, Orchestrator.OrchestratorV2>;
+    readonly setup: (
+      race: GroupRaceIds,
+    ) => Effect.Effect<A, Orchestrator.OrchestratorV2Error, Orchestrator.OrchestratorV2>;
+    readonly pauseAt: (pause: Effect.Effect<void>, race: GroupRaceIds) => () => void;
+    readonly intrude: (
+      race: GroupRaceIds & { readonly setUp: A },
+    ) => Effect.Effect<string, never, Orchestrator.OrchestratorV2>;
   }) {
     const projects = yield* ProjectService.ProjectService;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const scratchProjectId = ProjectId.make(`group-race-${input.name}-scratch`);
     const folderProjectId = ProjectId.make(`group-race-${input.name}-folder`);
     const folder = `/work/group-race-${input.name}/2026-01-01-notes-a1b2c3d4`;
@@ -1218,7 +1228,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
     }
     const thread = (name: string) => ThreadId.make(`group-race-${input.name}-${name}`);
     const mover = thread("mover");
-    const create = (name: string, groupedUnderThreadId?: ThreadId) =>
+    const create: GroupRaceIds["create"] = (name, options = {}) =>
       orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make(`${thread(name)}-create`),
@@ -1231,66 +1241,39 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
-        worktreePath: folder,
-        ...(groupedUnderThreadId === undefined ? {} : { groupedUnderThreadId }),
+        worktreePath: options.worktreePath ?? folder,
+        ...(options.groupedUnderThreadId === undefined
+          ? {}
+          : { groupedUnderThreadId: options.groupedUnderThreadId }),
       });
     yield* create("mover");
-    for (const name of input.plain) yield* create(name);
-    for (const name of input.grouped) yield* create(name, mover);
+    const race: GroupRaceIds = { mover, scratchProjectId, thread, projections, create };
+    const setUp = yield* input.setup(race);
 
-    const listed = yield* Deferred.make<void>();
-    const releaseMove = yield* Deferred.make<void>();
-    const listGrouped = projections.findThreadIdsGroupedUnder;
-    const listSpy = vi
-      .spyOn(projections, "findThreadIdsGroupedUnder")
-      .mockImplementation((threadId) =>
-        listGrouped(threadId).pipe(
-          Effect.tap(() => Deferred.succeed(listed, undefined)),
-          Effect.tap(() => Deferred.await(releaseMove)),
-        ),
-      );
-    // `intrusionWaits` hears the second request for the grouping lock: the intruder asking for a turn.
-    const intrusionWaits = yield* Deferred.make<void>();
-    const withGroupingLock = executor.withGroupingLock;
-    let groupingRequests = 0;
-    const observeGrouping: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withGroupingLock"] =
-      (effect) =>
-        Effect.suspend(() =>
-          ++groupingRequests === 1
-            ? withGroupingLock(effect)
-            : Deferred.succeed(intrusionWaits, undefined).pipe(
-                Effect.andThen(withGroupingLock(effect)),
-              ),
-        );
-    const groupingSpy = vi.spyOn(executor, "withGroupingLock").mockImplementation(observeGrouping);
+    const reached = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let paused = false;
+    const pause = Effect.suspend(() => {
+      if (paused) return Effect.void;
+      paused = true;
+      return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)));
+    });
+    const restore = input.pauseAt(pause, race);
     const outcome = yield* Effect.gen(function* () {
-      const moving = yield* orchestrator
-        .dispatch({
-          type: "thread.project.adopt-folder",
-          commandId: CommandId.make(`group-race-${input.name}-move`),
-          threadId: mover,
-          projectId: folderProjectId,
-        })
-        .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(listed);
       const intruding = yield* input
-        .intrude({ mover, scratchProjectId, thread })
+        .intrude({ ...race, setUp })
         .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Effect.raceFirst(Deferred.await(intrusionWaits), Fiber.await(intruding));
-      // Going ahead without waiting would commit now, under a thread that is about to leave.
-      assert.isUndefined(intruding.pollUnsafe());
-      yield* Deferred.succeed(releaseMove, undefined);
-      yield* Fiber.join(moving);
+      yield* Deferred.await(reached);
+      yield* orchestrator.dispatch({
+        type: "thread.project.adopt-folder",
+        commandId: CommandId.make(`group-race-${input.name}-move`),
+        threadId: mover,
+        projectId: folderProjectId,
+      });
+      assert.equal((yield* projections.getThreadShell(mover))?.projectId, folderProjectId);
+      yield* Deferred.succeed(release, undefined);
       return yield* Fiber.join(intruding);
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          listSpy.mockRestore();
-          groupingSpy.mockRestore();
-        }),
-      ),
-    );
-    assert.equal((yield* projections.getThreadShell(mover))?.projectId, folderProjectId);
+    }).pipe(Effect.ensuring(Effect.sync(restore)));
     return { outcome, thread, scratchProjectId, projections };
   });
 
@@ -1307,80 +1290,176 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
       }),
     );
 
-  it.effect("a thread joining a group waits for that group's thread to finish moving project", () =>
-    Effect.gen(function* () {
-      const race = yield* groupMoveRace({
-        name: "update",
-        plain: ["joiner"],
-        grouped: [],
-        intrude: ({ mover, thread }) =>
-          dispatchOutcome({
-            type: "thread.metadata.update",
-            commandId: CommandId.make("group-race-update-join"),
-            threadId: thread("joiner"),
-            groupedUnderThreadId: mover,
-          }),
-      });
-      assert.equal(race.outcome, `Thread ${race.thread("mover")} belongs to another project.`);
-      const joiner = yield* race.projections.getThreadShell(race.thread("joiner"));
-      assert.isNull(joiner?.groupedUnderThreadId ?? null);
-    }),
+  // A command that checks its group target in `findThread` stops once it has read the mover.
+  const pauseAfterReadingMover = (
+    pause: Effect.Effect<void>,
+    { projections, mover }: GroupRaceIds,
+  ) => {
+    const find = projections.findThread;
+    const spy = vi
+      .spyOn(projections, "findThread")
+      .mockImplementation((threadId) =>
+        find(threadId).pipe(Effect.tap(() => (threadId === mover ? pause : Effect.void))),
+      );
+    return () => spy.mockRestore();
+  };
+
+  it.effect(
+    "a thread joining a group that moved project meanwhile is written without a group",
+    () =>
+      Effect.gen(function* () {
+        const race = yield* groupMoveRace({
+          name: "update",
+          setup: ({ create }) => create("joiner"),
+          pauseAt: pauseAfterReadingMover,
+          intrude: ({ mover, thread }) =>
+            dispatchOutcome({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("group-race-update-join"),
+              threadId: thread("joiner"),
+              groupedUnderThreadId: mover,
+            }),
+        });
+        assert.equal(race.outcome, "done");
+        const joiner = yield* race.projections.getThreadShell(race.thread("joiner"));
+        assert.isNull(joiner?.groupedUnderThreadId ?? null);
+      }),
   );
 
-  it.effect("a thread created into a group waits for that group's thread to finish moving", () =>
-    Effect.gen(function* () {
-      const race = yield* groupMoveRace({
-        name: "create",
-        plain: [],
-        grouped: [],
-        intrude: ({ mover, scratchProjectId, thread }) =>
-          dispatchOutcome({
-            type: "thread.create",
-            commandId: CommandId.make("group-race-create-join"),
-            createdBy: "agent",
-            creationSource: "mcp",
-            threadId: thread("spawned"),
-            projectId: scratchProjectId,
-            title: "spawned",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            groupedUnderThreadId: mover,
-          }),
-      });
-      assert.equal(race.outcome, `Thread ${race.thread("mover")} belongs to another project.`);
-      assert.isNull(yield* race.projections.getThreadShell(race.thread("spawned")));
-    }),
+  it.effect(
+    "a thread created into a group that moved project meanwhile starts without a group",
+    () =>
+      Effect.gen(function* () {
+        const race = yield* groupMoveRace({
+          name: "create",
+          setup: () => Effect.void,
+          pauseAt: pauseAfterReadingMover,
+          intrude: ({ mover, scratchProjectId, thread }) =>
+            dispatchOutcome({
+              type: "thread.create",
+              commandId: CommandId.make("group-race-create-join"),
+              createdBy: "agent",
+              creationSource: "mcp",
+              threadId: thread("spawned"),
+              projectId: scratchProjectId,
+              title: "spawned",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              groupedUnderThreadId: mover,
+            }),
+        });
+        assert.equal(race.outcome, "done");
+        const spawned = yield* race.projections.getThreadShell(race.thread("spawned"));
+        assert.equal(spawned?.projectId, race.scratchProjectId);
+        assert.isNull(spawned?.groupedUnderThreadId ?? null);
+      }),
   );
 
-  it.effect("a fork of a grouped thread waits for the group's thread to finish moving", () =>
-    Effect.gen(function* () {
-      const race = yield* groupMoveRace({
-        name: "fork",
-        plain: [],
-        grouped: ["child"],
-        intrude: ({ thread }) =>
-          dispatchOutcome({
-            type: "thread.fork",
-            commandId: CommandId.make("group-race-fork-join"),
-            sourceThreadId: thread("child"),
-            targetThreadId: thread("forked"),
-            sourcePoint: { type: "latest_stable" },
-            sideChat: true,
-            createdBy: "user",
-            creationSource: "web",
-          }),
-      });
-      assert.equal(race.outcome, "done");
-      // The move released the child, so the fork it made afterwards joins nothing.
-      const child = yield* race.projections.getThreadShell(race.thread("child"));
-      const forked = yield* race.projections.getThreadShell(race.thread("forked"));
-      assert.isNull(child?.groupedUnderThreadId ?? null);
-      assert.isNull(forked?.groupedUnderThreadId ?? null);
-      assert.equal(forked?.projectId, race.scratchProjectId);
-    }),
+  it.effect(
+    "a fork of a grouped thread, read before the group moved project, starts ungrouped",
+    () =>
+      Effect.gen(function* () {
+        const race = yield* groupMoveRace({
+          name: "fork",
+          setup: ({ create, mover }) => create("child", { groupedUnderThreadId: mover }),
+          // The fork's own read of its target comes after it read its source; the dispatch wrapper's
+          // read of the target comes before, so it is the second.
+          pauseAt: (pause, { projections, thread }) => {
+            const find = projections.findThread;
+            let targetReads = 0;
+            const spy = vi
+              .spyOn(projections, "findThread")
+              .mockImplementation((threadId) =>
+                find(threadId).pipe(
+                  Effect.tap(() =>
+                    threadId === thread("forked") && ++targetReads === 2 ? pause : Effect.void,
+                  ),
+                ),
+              );
+            return () => spy.mockRestore();
+          },
+          intrude: ({ thread }) =>
+            dispatchOutcome({
+              type: "thread.fork",
+              commandId: CommandId.make("group-race-fork-join"),
+              sourceThreadId: thread("child"),
+              targetThreadId: thread("forked"),
+              sourcePoint: { type: "latest_stable" },
+              sideChat: true,
+              createdBy: "user",
+              creationSource: "web",
+            }),
+        });
+        assert.equal(race.outcome, "done");
+        const child = yield* race.projections.getThreadShell(race.thread("child"));
+        const forked = yield* race.projections.getThreadShell(race.thread("forked"));
+        assert.isNull(child?.groupedUnderThreadId ?? null);
+        assert.isNull(forked?.groupedUnderThreadId ?? null);
+        assert.equal(forked?.projectId, race.scratchProjectId);
+      }),
+  );
+
+  it.effect(
+    "a task an agent delegates from a grouped thread starts ungrouped once the group moved",
+    () =>
+      Effect.gen(function* () {
+        const race = yield* groupMoveRace({
+          name: "delegate",
+          setup: ({ create, mover, thread }) =>
+            Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              yield* create("coordinator", {
+                groupedUnderThreadId: mover,
+                worktreePath: process.cwd(),
+              });
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make("group-race-delegate-first"),
+                threadId: thread("coordinator"),
+                messageId: MessageId.make("group-race-delegate-first"),
+                text: "Delegate the research.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+              });
+              return (yield* orchestrator.getThreadProjection(thread("coordinator"))).runs[0]!;
+            }),
+          // The delegation counts the parent's tasks after it read the parent, before it builds the child.
+          pauseAt: (pause, { projections }) => {
+            const count = projections.getSubagentCount;
+            const spy = vi
+              .spyOn(projections, "getSubagentCount")
+              .mockImplementation((threadId) => count(threadId).pipe(Effect.tap(() => pause)));
+            return () => spy.mockRestore();
+          },
+          intrude: ({ thread, setUp: parentRun }) =>
+            dispatchOutcome({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make("group-race-delegate-task"),
+              parentThreadId: thread("coordinator"),
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: "Research the sources.",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "settled_only",
+            }),
+        });
+        assert.equal(race.outcome, "done");
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const task = (yield* orchestrator.getThreadProjection(race.thread("coordinator")))
+          .subagents[0]!;
+        const child = yield* race.projections.getThreadShell(task.childThreadId!);
+        assert.equal(child?.projectId, race.scratchProjectId);
+        assert.isNull(child?.groupedUnderThreadId ?? null);
+      }),
   );
 
   it.effect("deleted sources keep the html_render pages any live fork shows", () =>
