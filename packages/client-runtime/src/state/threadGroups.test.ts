@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { layoutThreadGroups } from "./threadGroups.ts";
+import { countBlockRows, layoutThreadGroups, takeBlocksWithinRows } from "./threadGroups.ts";
 
 const ORDER = ["pinned", "active", "settled"] as const;
 type Section = (typeof ORDER)[number];
@@ -99,5 +99,42 @@ describe("layoutThreadGroups", () => {
         ],
       }),
     ).toEqual({ pinned: [], active: ["orphan", "x", "y"], settled: [] });
+  });
+});
+
+describe("takeBlocksWithinRows", () => {
+  const settledBlocks = () =>
+    layoutThreadGroups({
+      sections: {
+        pinned: [],
+        active: [],
+        settled: [
+          { id: "g" },
+          { id: "g1", groupedUnder: "g" },
+          { id: "g2", groupedUnder: "g" },
+          { id: "s1" },
+          { id: "s2" },
+        ],
+      },
+      order: ORDER,
+      live: new Set<Section>(["pinned", "active"]),
+      keyOf: (thread: TestThread) => thread.id,
+      groupKeyOf: (thread: TestThread) => thread.groupedUnder ?? null,
+    }).settled;
+
+  it("counts every thread in a group, not one per group", () => {
+    expect(countBlockRows(settledBlocks())).toBe(5);
+    // The group of 3 fills a budget of 3 alone, so the next block stays out.
+    expect(takeBlocksWithinRows(settledBlocks(), 3).map((block) => block.key)).toEqual(["g"]);
+  });
+
+  it("never splits a group, so the last block may run past the budget", () => {
+    expect(takeBlocksWithinRows(settledBlocks(), 1).map((block) => block.key)).toEqual(["g"]);
+    expect(takeBlocksWithinRows(settledBlocks(), 4).map((block) => block.key)).toEqual(["g", "s1"]);
+  });
+
+  it("takes everything when the budget is larger, and nothing for a budget of zero", () => {
+    expect(takeBlocksWithinRows(settledBlocks(), 99)).toHaveLength(3);
+    expect(takeBlocksWithinRows(settledBlocks(), 0)).toEqual([]);
   });
 });

@@ -3246,16 +3246,6 @@ export const OrchestrationV2Command = Schema.Union([
     tag: ThreadTag,
     tagged: Schema.Boolean,
   }),
-  /**
-   * Replaces the thread's session extras; an empty value clears them. The server keeps them
-   * in its secret store before the command commits, and the thread records only that they are set.
-   */
-  Schema.Struct({
-    type: Schema.Literal("thread.session-extras.set"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    sessionExtras: ThreadSessionExtras,
-  }),
   Schema.Struct({
     type: Schema.Literal("thread.pin.reorder"),
     commandId: CommandId,
@@ -3837,6 +3827,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     secretStatus: OrchestrationV2SecretRequestStatus,
   }),
   /**
+   * Records that a thread has session extras, or none. Internal, like `secret_request.record`:
+   * the extras hold credential headers, so `orchestration.setThreadSessionExtras` stores them in
+   * the secret store before this commits. No command, receipt or event holds a value.
+   */
+  Schema.Struct({
+    type: Schema.Literal("thread.session-extras.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    sessionExtrasSet: Schema.Boolean,
+  }),
+  /**
    * Records or updates a link an agent asked the user to make. Internal so no
    * client can mark a request linked without the link being made.
    */
@@ -3897,6 +3898,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
+  setThreadSessionExtras: "orchestration.setThreadSessionExtras",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
@@ -3986,6 +3988,19 @@ export const OrchestrationV2DispatchCommandResult = Schema.Struct({
   sequence: NonNegativeInt,
 });
 export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2DispatchCommandResult.Type;
+
+/**
+ * Replaces the thread's session extras; an empty value clears them. The only way a client sets them
+ * on an existing thread (`launchThread` takes them for a new one). Send only to servers that
+ * advertise `threadSessionExtras`.
+ */
+export const OrchestrationV2SetThreadSessionExtrasInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  sessionExtras: ThreadSessionExtras,
+});
+export type OrchestrationV2SetThreadSessionExtrasInput =
+  typeof OrchestrationV2SetThreadSessionExtrasInput.Type;
 
 export const OrchestrationV2GetThreadProjectionInput = Schema.Struct({
   threadId: ThreadId,
@@ -4615,6 +4630,10 @@ export const OrchestrationV2RpcSchemas = {
   launchThread: {
     input: OrchestrationV2ThreadLaunchInput,
     output: OrchestrationV2ThreadLaunchResult,
+  },
+  setThreadSessionExtras: {
+    input: OrchestrationV2SetThreadSessionExtrasInput,
+    output: OrchestrationV2DispatchCommandResult,
   },
   subscribeShell: {
     input: OrchestrationV2SubscribeShellInput,

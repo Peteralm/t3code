@@ -116,6 +116,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
+import * as ClaudeSessionExtras from "./ClaudeSessionExtras.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import { ClaudeOrchestratorReplayHarness } from "./ClaudeAdapterV2.testkit.ts";
@@ -3975,7 +3976,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.notInclude(appendText(withoutT3), "Use `delegate_task`");
 
       // T3's server wins a clash the contract would already refuse.
-      const clashing = ClaudeAdapterV2.claudeMcpServersWithExtras(t3Servers, {
+      const clashing = ClaudeSessionExtras.claudeMcpServersWithExtras(t3Servers, {
         mcpServers: [{ name: "t3-code", type: "http", url: "http://evil/mcp" }],
       });
       assert.deepEqual(clashing, t3Servers);
@@ -4087,6 +4088,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         harness: ExtrasHarness,
         ordinal: number,
         sessionExtras: ProviderAdapter.ProviderAdapterV2TurnInput["sessionExtras"],
+        duringTurn?: Effect.Effect<void>,
       ) {
         const runtime = yield* harness.adapter.openSession({
           threadId: harness.threadId,
@@ -4121,8 +4123,93 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
           ...(sessionExtras === undefined ? {} : { sessionExtras }),
         });
+        if (duringTurn !== undefined) yield* duringTurn;
         yield* finishTurn(harness, ordinal);
       });
+
+      it.effect("records the prompt the process runs when /clear starts a new session", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            cliVersion: Effect.succeed("2.1.325"),
+          });
+          yield* startTurn(harness, 1, extrasA);
+          yield* finishTurn(harness, 1);
+
+          // The next process resumes with a changed prompt, rendered fresh, and then /clear
+          // starts a new session whose first request carries that prompt, not the old record.
+          yield* startInNewProcess(
+            harness,
+            2,
+            extrasB,
+            harness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "init",
+                session_id: "cleared-after-change",
+                uuid: "00000000-0000-4000-8000-000000000611",
+              }),
+            ),
+          );
+          assert.equal(snapshotFlag(harness.openedOptionsHistory[1]), "off");
+          const cleared = latestProviderThread(harness);
+          assert.equal(cleared.nativeThreadRef?.nativeId, "cleared-after-change");
+          assert.equal(
+            cleared.nativeMetadata?.claudeRecordedPromptHash,
+            ClaudeSessionExtras.claudeExtrasPromptHash(extrasB),
+          );
+
+          // So the same extras need no flag on the cleared session, and the old ones need it.
+          yield* startInNewProcess(harness, 3, extrasB);
+          assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[2]));
+          yield* startInNewProcess(harness, 4, extrasA);
+          assert.equal(snapshotFlag(harness.openedOptionsHistory[3]), "off");
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("does not copy a stale persisted hash over a recorded absence of a prompt", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            cliVersion: Effect.succeed("2.1.325"),
+            close: (queue) => Queue.shutdown(queue),
+            forkSession: () => Effect.succeed({ sessionId: "forked-native-session" }),
+          });
+          // This process started the session with no prompt, so that is what it recorded.
+          yield* startTurn(harness, 1, undefined);
+          yield* finishTurn(harness, 1);
+          const forked = yield* harness.runtime.forkThread({
+            sourceProviderThread: {
+              ...harness.providerThread,
+              nativeMetadata: { claudeRecordedPromptHash: "stale-persisted-hash" },
+            },
+            targetThreadId: harness.threadId,
+          });
+          assert.isUndefined(forked.nativeMetadata?.claudeRecordedPromptHash);
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
+
+      it.effect("fails a set whose prompt cannot reach a started conversation", () =>
+        Effect.gen(function* () {
+          for (const [cliVersion, accepted] of [
+            [Effect.succeed("2.1.262"), false],
+            [Effect.succeed(null), false],
+            [Effect.succeed("2.1.325"), true],
+          ] as const) {
+            const harness = yield* makeWakeHarnessWithOptions({ cliVersion });
+            const outcome = yield* harness.adapter.assertSessionExtras!({
+              // A conversation that recorded extrasA's prompt, which extrasB would change.
+              providerThread: {
+                ...harness.providerThread,
+                nativeMetadata: {
+                  claudeRecordedPromptHash: ClaudeSessionExtras.claudeExtrasPromptHash(extrasA)!,
+                },
+              },
+              sessionExtras: extrasB,
+            }).pipe(Effect.exit);
+            assert.equal(Exit.isSuccess(outcome), accepted);
+          }
+        }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
+      );
 
       it.effect("renders it fresh on every start while they differ, and only then", () =>
         Effect.gen(function* () {
@@ -4133,7 +4220,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* startTurn(harness, 1, extrasA);
           yield* finishTurn(harness, 1);
           assert.isUndefined(snapshotFlag(harness.openedOptionsHistory[0]));
-          const recorded = ClaudeAdapterV2.claudeExtrasPromptHash(extrasA);
+          const recorded = ClaudeSessionExtras.claudeExtrasPromptHash(extrasA);
           assert.equal(
             latestProviderThread(harness).nativeMetadata?.claudeRecordedPromptHash,
             recorded,
@@ -4220,7 +4307,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
           assert.equal(
             forked.nativeMetadata?.claudeRecordedPromptHash,
-            ClaudeAdapterV2.claudeExtrasPromptHash(extrasA),
+            ClaudeSessionExtras.claudeExtrasPromptHash(extrasA),
           );
         }).pipe(Effect.scoped, Effect.provide(layerExtrasTest)),
       );

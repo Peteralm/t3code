@@ -637,6 +637,32 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   return yield* spawnAndCollect(claudeSettings.binaryPath, command);
 });
 
+/** The installed Claude Code version, or null when it cannot be run or does not say. */
+export const probeClaudeCliVersion = Effect.fn("probeClaudeCliVersion")(function* (
+  claudeSettings: ClaudeSettings,
+  environment?: NodeJS.ProcessEnv,
+): Effect.fn.Return<
+  string | null,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> {
+  const resolvedEnvironment = environment ?? process.env;
+  const probe = yield* runClaudeCommand(
+    claudeSettings,
+    ["--version"],
+    providerProbeEnvironment(resolvedEnvironment),
+  ).pipe(
+    Effect.timeoutOption(
+      resolveProviderProbeTimeoutMs("claude", CLAUDE_VERSION_CHECK_TIMEOUT_MS, resolvedEnvironment),
+    ),
+    Effect.result,
+  );
+  if (Result.isFailure(probe) || Option.isNone(probe.success) || probe.success.value.code !== 0) {
+    return null;
+  }
+  return parseCliVersionResult(probe.success.value);
+});
+
 export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnapshot")(function* (
   claudeSettings: ClaudeSettings,
   machineSnapshot: ServerProvider,

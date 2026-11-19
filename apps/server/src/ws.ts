@@ -122,7 +122,6 @@ import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
-import * as ThreadSessionExtras from "./orchestration-v2/ThreadSessionExtras.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
@@ -1448,7 +1447,6 @@ export const layerWsRpc = (
         | ServerConfig.ServerConfig
         | ServerSettings.ServerSettingsService
         | DocumentText.DocumentText
-        | ThreadSessionExtras.ThreadSessionExtrasStore
       >();
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -2322,6 +2320,36 @@ export const layerWsRpc = (
                       }),
                   }),
                 ),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras]: (input) =>
+          Effect.annotateCurrentSpan({
+            "orchestration_v2.command_id": input.commandId,
+            "orchestration_v2.thread_id": input.threadId,
+          }).pipe(
+            Effect.andThen(
+              startup.enqueueCommand(threadLaunch.setSessionExtras(input)).pipe(
+                // The extras equal the stored ones: nothing changed, so the sequence is the latest.
+                Effect.flatMap(
+                  Option.match({
+                    onSome: (result) => Effect.succeed({ sequence: result.sequence }),
+                    onNone: () =>
+                      applicationEvents.latestApplicationSequence.pipe(
+                        Effect.map((sequence) => ({ sequence })),
+                      ),
+                  }),
+                ),
+                Effect.mapError((cause) => {
+                  const detail = userFacingDispatchErrorMessage(cause);
+                  return new OrchestrationV2DispatchCommandError({
+                    commandId: input.commandId,
+                    commandType: ORCHESTRATION_V2_WS_METHODS.setThreadSessionExtras,
+                    message: detail ?? "Failed to set the thread's session extras",
+                    ...(detail === undefined ? {} : { detail }),
+                    cause,
+                  });
+                }),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>

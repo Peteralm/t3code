@@ -115,6 +115,31 @@ export function layoutThreadGroups<T, S extends string>(input: {
   return layout;
 }
 
+/** Threads a list of blocks renders: a group counts every thread in it, not one. */
+export function countBlockRows<T, S extends string>(
+  blocks: readonly ThreadGroupBlock<T, S>[],
+): number {
+  return blocks.reduce((total, block) => total + block.rows.length, 0);
+}
+
+/**
+ * The leading blocks that fill a budget of threads. A group is never split, so the last block may
+ * run past the budget; a shelf that pages by threads then lists at least that many.
+ */
+export function takeBlocksWithinRows<T, S extends string>(
+  blocks: readonly ThreadGroupBlock<T, S>[],
+  rowBudget: number,
+): ThreadGroupBlock<T, S>[] {
+  const taken: ThreadGroupBlock<T, S>[] = [];
+  let rows = 0;
+  for (const block of blocks) {
+    if (rows >= rowBudget) break;
+    taken.push(block);
+    rows += block.rows.length;
+  }
+  return taken;
+}
+
 /** What a collapsed shelf shows: only the open thread's row, on its own. */
 export function routeRowOnly<T, S extends string>(
   blocks: readonly ThreadGroupBlock<T, S>[],

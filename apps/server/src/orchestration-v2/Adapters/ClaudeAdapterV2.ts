@@ -7,6 +7,15 @@ import {
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
+  applyClaudeSessionExtrasLive,
+  assertClaudeSessionExtras,
+  claudeExtraMcpServersKey,
+  claudeExtrasPromptHash,
+  claudeMcpServersWithExtras,
+  claudeShouldRenderPromptFresh,
+  makeClaudeRecordedPrompts,
+} from "./ClaudeSessionExtras.ts";
+import {
   dynamicToolTitle,
   formatReadToolLabel,
   formatSearchToolLabel,
@@ -71,8 +80,6 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK takes a Node ChildProcess for the CLI.
 import * as NodeChildProcess from "node:child_process";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- prompt hashes are compared synchronously while building query options.
-import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -2561,40 +2568,6 @@ export function claudeMcpQueryOverrides(input: {
     },
   };
 }
-
-/** T3's own servers win a name clash, though the contract already refuses T3's names. */
-export function claudeMcpServersWithExtras(
-  base: ClaudeQueryOptions["mcpServers"],
-  extras: ThreadSessionExtras | undefined,
-): ClaudeQueryOptions["mcpServers"] {
-  const servers = extras?.mcpServers ?? [];
-  if (servers.length === 0) return base;
-  const merged: NonNullable<ClaudeQueryOptions["mcpServers"]> = {};
-  for (const server of servers) {
-    merged[server.name] = {
-      type: "http",
-      url: server.url,
-      ...(server.headers === undefined ? {} : { headers: { ...server.headers } }),
-    };
-  }
-  return { ...merged, ...base };
-}
-
-const claudeExtraMcpServersKey = (extras: ThreadSessionExtras | undefined) =>
-  JSON.stringify(extras?.mcpServers ?? []);
-
-/** Identifies a thread's extras prompt text without keeping it; null when there is none. */
-export function claudeExtrasPromptHash(extras: ThreadSessionExtras | undefined): string | null {
-  const text = extras?.appendSystemPrompt ?? "";
-  return text.length === 0 ? null : NodeCrypto.createHash("sha256").update(text).digest("hex");
-}
-
-// The first Claude Code release with `--system-prompt-snapshot`.
-const CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION = "2.1.263";
-
-const claudeTakesPromptSnapshotFlag = (cliVersion: string | null) =>
-  cliVersion !== null &&
-  compareSemverVersions(cliVersion, CLAUDE_PROMPT_SNAPSHOT_FLAG_VERSION) >= 0;
 
 function providerSession(input: {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
@@ -5228,6 +5201,8 @@ interface ClaudeLiveQueryContext {
   readonly baseMcpServers: ClaudeQueryOptions["mcpServers"];
   // The extra servers the process holds; empty after a failed update, so the next turn retries.
   extraMcpServersKey: string;
+  // The extras prompt this process started with, which a /clear session records.
+  readonly promptHash: string | null;
   selection: CompiledClaudeModelSelection;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
@@ -5927,6 +5902,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     planSelectionTransition: Effect.fn("ClaudeAdapterV2.planSelectionTransition")(function () {
       return Effect.succeed(turnScopedSelectionTransition());
     }),
+    assertSessionExtras: Effect.fn("ClaudeAdapterV2.assertSessionExtras")(function* ({
+      providerThread,
+      sessionExtras,
+    }) {
+      yield* assertClaudeSessionExtras({
+        driver: CLAUDE_PROVIDER,
+        providerThread,
+        sessionExtras,
+        cliVersion: adapterOptions.cliVersion,
+      });
+    }),
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
@@ -6069,8 +6055,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // The title T3 last applied to each native session, so a turn renames it only when the
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
-        // The extras prompt hash each native session recorded at its first request (null: none).
-        const recordedPromptHashes = new Map<string, string | null>();
+        const recordedPrompts = makeClaudeRecordedPrompts();
         const goalCheckedTurns = new Set<string>();
         // Background subagents can finish after root settlement; retain their registry for wake evidence and hydration.
         const sessionSubagentsByTaskId = yield* Ref.make(new Map<string, ActiveClaudeSubagent>());
@@ -6370,25 +6355,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const budget = pdfBudgets.get(nativeThreadId);
           const hasAppliedTitle = appliedSessionTitles.has(nativeThreadId);
           const recordedTitle = providerThread.nativeMetadata?.title;
-          const hasRecordedPrompt = recordedPromptHashes.has(nativeThreadId);
           if (
             budget === undefined &&
             !hasAppliedTitle &&
             recordedTitle === undefined &&
-            !hasRecordedPrompt
+            !recordedPrompts.has(nativeThreadId)
           ) {
             return providerThread;
           }
           const { claudeRecordedPromptHash: _previousPromptHash, ...persistedMetadata } =
             providerThread.nativeMetadata ?? {};
-          const recordedPromptHash = hasRecordedPrompt
-            ? recordedPromptHashes.get(nativeThreadId)
-            : providerThread.nativeMetadata?.claudeRecordedPromptHash;
+          const recordedPromptHash = recordedPrompts.recordedFor(nativeThreadId, providerThread);
           return {
             ...providerThread,
             nativeMetadata: {
               ...persistedMetadata,
-              ...(recordedPromptHash === undefined || recordedPromptHash === null
+              ...(recordedPromptHash === null
                 ? {}
                 : { claudeRecordedPromptHash: recordedPromptHash }),
               ...(budget === undefined
@@ -12955,26 +12937,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           live.selection = selection;
         });
 
-        // Only the MCP servers change in a running process; the system prompt waits for a new one.
-        const applySessionExtrasLive = Effect.fnUntraced(function* (
-          live: ClaudeLiveQueryContext,
-          extras: ThreadSessionExtras | undefined,
-        ) {
-          const key = claudeExtraMcpServersKey(extras);
-          if (live.extraMcpServersKey === key) return;
-          live.extraMcpServersKey = "";
-          const failed = yield* live.query.setMcpServers(
-            claudeMcpServersWithExtras(live.baseMcpServers, extras) ?? {},
-          );
-          live.extraMcpServersKey = key;
-          if (failed.length > 0) {
-            yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
-              nativeThreadId: live.nativeThreadId,
-              servers: failed,
-            });
-          }
-        });
-
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           nativeThreadId: string,
@@ -13052,11 +13014,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !existing.stopping &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
-            yield* applySessionExtrasLive(existing, turnInput.sessionExtras).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("orchestration-v2.claude-live-session-extras-failed", { cause }),
-              ),
-            );
+            yield* applyClaudeSessionExtrasLive(existing, turnInput.sessionExtras);
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
             // Auto/default may reflect a policy restriction that forbids restoring bypass.
             if (existing.permissionMode === "plan" && existing.openedPermissionMode !== "plan") {
@@ -13131,26 +13089,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
           const currentPromptHash = claudeExtrasPromptHash(turnInput.sessionExtras);
           // A new session records this start's prompt; a resumed one resends what it recorded.
-          const recordedPromptHash = !shouldResume
-            ? currentPromptHash
-            : recordedPromptHashes.has(nativeThreadId)
-              ? (recordedPromptHashes.get(nativeThreadId) ?? null)
-              : (turnInput.providerThread.nativeMetadata?.claudeRecordedPromptHash ?? null);
-          // Claude Code resends a conversation's recorded prompt on every resume, ignoring the text
-          // this start passes. `--system-prompt-snapshot off` renders it fresh but never replaces
-          // the record, so every start needs it while the prompt differs, and no start otherwise.
-          const promptChanged = recordedPromptHash !== currentPromptHash;
-          const promptSnapshotOff =
-            promptChanged &&
-            claudeTakesPromptSnapshotFlag(
-              adapterOptions.cliVersion === undefined ? null : yield* adapterOptions.cliVersion,
-            );
-          if (promptChanged && !promptSnapshotOff) {
-            yield* Effect.logWarning(
-              "orchestration-v2.claude-prompt-snapshot-unsupported: this Claude Code cannot render a changed system prompt; the thread keeps its first one.",
-              { threadId: turnInput.threadId },
-            );
-          }
+          const promptSnapshotOff = yield* claudeShouldRenderPromptFresh({
+            threadId: turnInput.threadId,
+            recorded: !shouldResume
+              ? currentPromptHash
+              : recordedPrompts.recordedFor(nativeThreadId, turnInput.providerThread),
+            current: currentPromptHash,
+            cliVersion: adapterOptions.cliVersion,
+          });
           const closed = yield* Deferred.make<void, never>();
           const queryOptions = makeClaudeQueryOptions({
             modelSelection: turnInput.modelSelection,
@@ -13246,7 +13192,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // title, so the last applied one stays authoritative until a turn compares again.
           if (!shouldResume) {
             appliedSessionTitles.set(nativeThreadId, turnInput.appThread.title);
-            recordedPromptHashes.set(nativeThreadId, currentPromptHash);
+            recordedPrompts.record(nativeThreadId, currentPromptHash);
           }
           yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
             status: "active",
@@ -13260,6 +13206,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             queryPolicyKey,
             baseMcpServers: mcpOverrides.mcpServers,
             extraMcpServersKey: claudeExtraMcpServersKey(turnInput.sessionExtras),
+            promptHash: currentPromptHash,
             selection: compiledSelection,
             closed,
             lastTurn: null,
@@ -13320,6 +13267,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     message.session_id !== context.nativeThreadId
                   ) {
                     clearedNativeSessions.set(context.nativeThreadId, message.session_id);
+                    // The new session records the prompt this process started with, not the old one's.
+                    recordedPrompts.record(context.nativeThreadId, context.promptHash);
+                    recordedPrompts.record(message.session_id, context.promptHash);
                   }
                   if (
                     message.type === "system" &&
@@ -14560,12 +14510,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return;
             }
-            // A failed update leaves the key empty, so the next turn applies the servers again.
-            yield* applySessionExtrasLive(live, sessionExtras).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("orchestration-v2.claude-live-session-extras-failed", { cause }),
-              ),
-            );
+            yield* applyClaudeSessionExtrasLive(live, sessionExtras);
           }),
           applyThreadTitle: Effect.fn("ClaudeAdapterV2.applyThreadTitle")(function* ({
             providerThread,
@@ -14880,11 +14825,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 forkInput.sourceProviderThread.nativeMetadata?.claudeAttachmentBudget;
               // The fork copies the source transcript, and with it the recorded prompt.
               const claudeRecordedPromptHash =
-                recordedPromptHashes.get(
+                recordedPrompts.recordedFor(
                   forkInput.sourceProviderThread.nativeThreadRef?.nativeId ?? "",
-                ) ??
-                forkInput.sourceProviderThread.nativeMetadata?.claudeRecordedPromptHash ??
-                undefined;
+                  forkInput.sourceProviderThread,
+                ) ?? undefined;
               return makeProviderThread({
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,

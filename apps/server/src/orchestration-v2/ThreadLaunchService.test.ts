@@ -2508,6 +2508,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
         isNonGitProject: launches.isNonGitProject,
         retryPreparation: launches.retryPreparation,
         prepareRun: launches.prepareRun,
+        setSessionExtras: launches.setSessionExtras,
       }),
       Effect.flip,
     );
@@ -3445,8 +3446,7 @@ it.effect("launches a Claude thread with session extras and records only that it
     assert.notInclude(stored, "PINEAPPLE");
 
     // A launch retry replays without undoing the extras a later command set.
-    yield* ThreadSessionExtras.dispatchSet({
-      type: "thread.session-extras.set",
+    yield* launches.setSessionExtras({
       commandId: CommandId.make("command:launch:session-extras:later"),
       threadId: launched.threadId,
       sessionExtras: { appendSystemPrompt: "Later prompt." },
@@ -3497,12 +3497,12 @@ it.effect("sets, clears and deletes a thread's session extras through orchestrat
     const updatedAt = claude.projection.thread.updatedAt;
 
     const set = {
-      type: "thread.session-extras.set" as const,
       commandId: CommandId.make("command:extras:set"),
       threadId: claude.threadId,
       sessionExtras,
     };
-    yield* ThreadSessionExtras.dispatchSet(set);
+    const firstSet = yield* launches.setSessionExtras(set);
+    assert.isTrue(Option.isSome(firstSet));
     let projection = yield* threads.getThreadProjection(claude.threadId);
     assert.isTrue(projection.thread.sessionExtrasSet);
     // Not activity: the thread keeps its place in lists.
@@ -3510,13 +3510,13 @@ it.effect("sets, clears and deletes a thread's session extras through orchestrat
     assert.deepEqual(yield* store.read(claude.threadId), Option.some(sessionExtras));
 
     // A retry of the first set replays its receipt and leaves the later clear alone.
-    yield* ThreadSessionExtras.dispatchSet({
+    yield* launches.setSessionExtras({
       ...set,
       commandId: CommandId.make("command:extras:clear"),
       sessionExtras: {},
     });
-    const replayed = yield* ThreadSessionExtras.dispatchSet(set);
-    assert.isTrue(replayed.replayed);
+    const replayed = yield* launches.setSessionExtras(set);
+    assert.isTrue(Option.isSome(replayed) && replayed.value.replayed);
     projection = yield* threads.getThreadProjection(claude.threadId);
     assert.isUndefined(projection.thread.sessionExtrasSet);
     assert.isTrue(Option.isNone(yield* store.read(claude.threadId)));
@@ -3525,19 +3525,22 @@ it.effect("sets, clears and deletes a thread's session extras through orchestrat
     const codex = yield* launches.launch(
       launchInput({ command: "command:extras:codex", thread: "thread:extras:codex" }),
     );
-    yield* ThreadSessionExtras.dispatchSet({
+    yield* launches.setSessionExtras({
       ...set,
       commandId: CommandId.make("command:extras:codex-clear"),
       threadId: codex.threadId,
       sessionExtras: {},
     });
-    const refused = yield* ThreadSessionExtras.dispatchSet({
-      ...set,
-      commandId: CommandId.make("command:extras:codex-set"),
-      threadId: codex.threadId,
-    }).pipe(Effect.flip);
-    assert.include(
-      JSON.stringify(refused),
+    const refused = yield* launches
+      .setSessionExtras({
+        ...set,
+        commandId: CommandId.make("command:extras:codex-set"),
+        threadId: codex.threadId,
+      })
+      .pipe(Effect.flip);
+    assert.equal(refused._tag, "ThreadSessionExtrasUnsupportedError");
+    assert.equal(
+      refused.message,
       "Session extras are supported only for Claude threads; provider codex cannot take them.",
     );
     assert.isTrue(Option.isNone(yield* store.read(codex.threadId)));
@@ -3545,11 +3548,29 @@ it.effect("sets, clears and deletes a thread's session extras through orchestrat
       (yield* threads.getThreadProjection(codex.threadId)).thread.sessionExtrasSet,
     );
 
-    // Deleting the thread queues the removal of its stored extras.
-    yield* ThreadSessionExtras.dispatchSet({
+    yield* launches.setSessionExtras({
       ...set,
       commandId: CommandId.make("command:extras:set-again"),
     });
+    // Setting what is already set changes nothing: no event, no queued effect, no rewrite.
+    const sequenceBefore = (yield* threads.getThreadProjection(claude.threadId)).updatedAt;
+    const identical = yield* launches.setSessionExtras({
+      ...set,
+      commandId: CommandId.make("command:extras:identical"),
+    });
+    assert.isTrue(Option.isNone(identical));
+    assert.deepEqual(yield* outbox.listByCommandId(CommandId.make("command:extras:identical")), []);
+    assert.deepEqual(
+      (yield* threads.getThreadProjection(claude.threadId)).updatedAt,
+      sequenceBefore,
+    );
+
+    // No command, event or receipt holds a header value.
+    const stored = yield* databaseText;
+    assert.notInclude(stored, SESSION_EXTRAS_TOKEN);
+    assert.notInclude(stored, "PINEAPPLE");
+
+    // Deleting the thread queues the removal of its stored extras.
     yield* threads.dispatch({
       type: "thread.delete",
       commandId: CommandId.make("command:extras:delete"),

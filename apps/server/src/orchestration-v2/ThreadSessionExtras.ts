@@ -1,7 +1,8 @@
 // A thread's session extras carry MCP header credentials, so they live in the server secret
-// store; orchestration records only that a thread has some (`sessionExtrasSet`).
+// store; orchestration records only that a thread has some (`sessionExtrasSet`). They reach the
+// server through `launchThread` and `orchestration.setThreadSessionExtras`, never through a command.
 import {
-  type OrchestrationV2Command,
+  type CommandId,
   type ProviderInstanceId,
   type ThreadId,
   ThreadSessionExtras,
@@ -10,11 +11,13 @@ import {
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import type * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
@@ -36,7 +39,19 @@ export class ThreadSessionExtrasUnsupportedError extends Schema.TaggedError<Thre
   }
 }
 
-/** Fails unless the provider instance's adapter declares `sessions.supportsSessionExtras`. */
+export class ThreadSessionExtrasThreadDeletedError extends Schema.TaggedError<ThreadSessionExtrasThreadDeletedError>()(
+  "ThreadSessionExtrasThreadDeletedError",
+  { threadId: Schema.String },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} is deleted.`;
+  }
+}
+
+/**
+ * The one provider check for session extras: fails unless the provider instance's adapter declares
+ * `sessions.supportsSessionExtras`, and answers that adapter for the checks that need it.
+ */
 export const assertProviderTakesSessionExtras = Effect.fn(
   "ThreadSessionExtras.assertProviderTakesSessionExtras",
 )(function* (instanceId: ProviderInstanceId) {
@@ -46,13 +61,13 @@ export const assertProviderTakesSessionExtras = Effect.fn(
     return yield* new ThreadSessionExtrasUnsupportedError({ instanceId });
   }
   const capabilities = yield* adapter.value.getCapabilities().pipe(Effect.option);
-  if (Option.isSome(capabilities) && capabilities.value.sessions.supportsSessionExtras === true) {
-    return;
+  if (Option.isNone(capabilities) || capabilities.value.sessions.supportsSessionExtras !== true) {
+    return yield* new ThreadSessionExtrasUnsupportedError({
+      instanceId,
+      driver: adapter.value.driver,
+    });
   }
-  return yield* new ThreadSessionExtrasUnsupportedError({
-    instanceId,
-    driver: adapter.value.driver,
-  });
+  return adapter.value;
 });
 
 const StoredExtras = Schema.fromJsonString(ThreadSessionExtras);
@@ -63,22 +78,35 @@ const decodeStored = Schema.decodeUnknownEffect(StoredExtras);
 const storeName = (threadId: ThreadId) =>
   `thread-session-extras-${Buffer.from(threadId, "utf8").toString("base64url")}`;
 
+/** Header order is not meaning; server order is, so servers keep theirs. */
+const canonical = (extras: ThreadSessionExtras) =>
+  JSON.stringify({
+    mcpServers: (extras.mcpServers ?? []).map((server) => ({
+      name: server.name,
+      type: server.type,
+      url: server.url,
+      headers: Object.entries(server.headers ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
+    })),
+    appendSystemPrompt: extras.appendSystemPrompt ?? "",
+  });
+
 export class ThreadSessionExtrasStore extends Context.Service<
   ThreadSessionExtrasStore,
   {
+    /** Stored extras that no longer decode count as none: nothing can use them. */
     readonly read: (
       threadId: ThreadId,
     ) => Effect.Effect<Option.Option<ThreadSessionExtras>, ThreadSessionExtrasStoreError>;
     /**
-     * Stores `extras` (an empty value removes them), then runs `commit`, which records the change
-     * in orchestration. A failed commit restores the previous extras, so the store never holds
-     * extras the thread does not record. One replacement per thread runs at a time.
+     * Stores `extras` (empty removes them), then runs `commit`, which records the change. Both run
+     * to completion once begun, and a failed commit restores the old extras. Equal extras run no
+     * `commit` and answer none. One replacement per thread runs at a time.
      */
     readonly replace: <A, E, R>(
       threadId: ThreadId,
       extras: ThreadSessionExtras,
       commit: Effect.Effect<A, E, R>,
-    ) => Effect.Effect<A, E | ThreadSessionExtrasStoreError, R>;
+    ) => Effect.Effect<Option.Option<A>, E | ThreadSessionExtrasStoreError, R>;
     readonly remove: (threadId: ThreadId) => Effect.Effect<void, ThreadSessionExtrasStoreError>;
   }
 >()("t3/orchestration-v2/ThreadSessionExtras/ThreadSessionExtrasStore") {}
@@ -90,32 +118,49 @@ export const make = Effect.gen(function* () {
   const storeError = (threadId: ThreadId, operation: string) => (cause: unknown) =>
     new ThreadSessionExtrasStoreError({ threadId, operation, cause });
 
-  const read = Effect.fn("ThreadSessionExtrasStore.read")(function* (threadId: ThreadId) {
-    const stored = yield* secrets
-      .get(storeName(threadId))
-      .pipe(Effect.mapError(storeError(threadId, "read")));
-    if (Option.isNone(stored)) return Option.none<ThreadSessionExtras>();
-    const extras = yield* decodeStored(new TextDecoder().decode(stored.value)).pipe(
-      Effect.mapError(storeError(threadId, "decode")),
+  const readRaw = (threadId: ThreadId) =>
+    secrets.get(storeName(threadId)).pipe(Effect.mapError(storeError(threadId, "read")));
+
+  // Stored bytes that fail to decode were written by an older shape, or damaged; log it and go on.
+  const decodeRaw = Effect.fn("ThreadSessionExtrasStore.decode")(function* (
+    threadId: ThreadId,
+    raw: Option.Option<Uint8Array>,
+  ) {
+    if (Option.isNone(raw)) return Option.none<ThreadSessionExtras>();
+    return yield* decodeStored(new TextDecoder().decode(raw.value)).pipe(
+      Effect.asSome,
+      Effect.catch(() =>
+        Effect.logWarning(
+          "orchestration-v2.thread-session-extras-undecodable: the stored extras cannot be read, so the thread runs without them until they are set again.",
+          { threadId },
+        ).pipe(Effect.as(Option.none<ThreadSessionExtras>())),
+      ),
     );
-    return Option.some(extras);
   });
+
+  const read = Effect.fn("ThreadSessionExtrasStore.read")(function* (threadId: ThreadId) {
+    return yield* decodeRaw(threadId, yield* readRaw(threadId));
+  });
+
+  const writeRaw = (threadId: ThreadId, raw: Option.Option<Uint8Array>) =>
+    Option.match(raw, {
+      onNone: () =>
+        secrets.remove(storeName(threadId)).pipe(Effect.mapError(storeError(threadId, "remove"))),
+      onSome: (bytes) =>
+        secrets
+          .set(storeName(threadId), bytes)
+          .pipe(Effect.mapError(storeError(threadId, "write"))),
+    });
 
   const write = Effect.fn("ThreadSessionExtrasStore.write")(function* (
     threadId: ThreadId,
-    extras: Option.Option<ThreadSessionExtras>,
+    extras: ThreadSessionExtras,
   ) {
-    if (Option.isNone(extras) || !threadSessionExtrasAreSet(extras.value)) {
-      return yield* secrets
-        .remove(storeName(threadId))
-        .pipe(Effect.mapError(storeError(threadId, "remove")));
-    }
-    const encoded = yield* encodeStored(extras.value).pipe(
+    if (!threadSessionExtrasAreSet(extras)) return yield* writeRaw(threadId, Option.none());
+    const encoded = yield* encodeStored(extras).pipe(
       Effect.mapError(storeError(threadId, "encode")),
     );
-    yield* secrets
-      .set(storeName(threadId), new TextEncoder().encode(encoded))
-      .pipe(Effect.mapError(storeError(threadId, "write")));
+    yield* writeRaw(threadId, Option.some(new TextEncoder().encode(encoded)));
   });
 
   const replace = Effect.fn("ThreadSessionExtrasStore.replace")(function* <A, E, R>(
@@ -126,17 +171,36 @@ export const make = Effect.gen(function* () {
     return yield* locks.withLock(
       threadId,
       Effect.gen(function* () {
-        const previous = yield* read(threadId);
-        yield* write(threadId, Option.some(extras));
-        return yield* commit.pipe(
-          Effect.tapError(() => write(threadId, previous).pipe(Effect.ignore)),
+        const previousRaw = yield* readRaw(threadId);
+        const previous = yield* decodeRaw(threadId, previousRaw);
+        // Stored bytes that did not decode are not "the same": setting or clearing replaces them.
+        const unchanged =
+          Option.isSome(previousRaw) && Option.isNone(previous)
+            ? false
+            : Option.match(previous, {
+                onNone: () => !threadSessionExtrasAreSet(extras),
+                onSome: (stored) => canonical(stored) === canonical(extras),
+              });
+        if (unchanged) return Option.none<A>();
+        // One section: an interruption between the store write and the commit would leave stored
+        // extras that the thread does not record.
+        return yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* write(threadId, extras);
+            const committed = yield* Effect.exit(commit);
+            if (Exit.isFailure(committed)) {
+              yield* writeRaw(threadId, previousRaw).pipe(Effect.ignore);
+              return yield* Effect.failCause(committed.cause);
+            }
+            return Option.some(committed.value);
+          }),
         );
       }),
     );
   });
 
   const remove = Effect.fn("ThreadSessionExtrasStore.remove")(function* (threadId: ThreadId) {
-    yield* locks.withLock(threadId, write(threadId, Option.none()));
+    yield* locks.withLock(threadId, writeRaw(threadId, Option.none()));
   });
 
   return ThreadSessionExtrasStore.of({ read, replace, remove });
@@ -144,15 +208,55 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(ThreadSessionExtrasStore, make);
 
-/** Stores the extras, then records them on the thread; the only way a set reaches orchestration. */
-export const dispatchSet = Effect.fn("ThreadSessionExtras.dispatchSet")(function* (
-  command: Extract<OrchestrationV2Command, { readonly type: "thread.session-extras.set" }>,
+/**
+ * Sets a thread's session extras: checks the thread and its provider, stores the extras, then
+ * records on the thread only that it has some. The only way a set reaches orchestration, so no
+ * command, receipt or event ever holds a header value. The answer is none when the extras equal
+ * the stored ones, and nothing was written, recorded or queued.
+ */
+export interface SetSessionExtrasInput {
+  readonly commandId: CommandId;
+  readonly threadId: ThreadId;
+  readonly sessionExtras: ThreadSessionExtras;
+}
+
+export const setSessionExtras = Effect.fn("ThreadSessionExtras.setSessionExtras")(function* (
+  input: SetSessionExtrasInput,
 ) {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const record = {
+    type: "thread.session-extras.record",
+    commandId: input.commandId,
+    threadId: input.threadId,
+    sessionExtrasSet: threadSessionExtrasAreSet(input.sessionExtras),
+  } as const;
   // A retry replays its receipt; storing its extras again would undo a later set.
-  if (yield* threads.hasReceipt(command.commandId)) return yield* threads.dispatch(command);
+  if (yield* threads.hasReceipt(input.commandId)) {
+    return Option.some(yield* threads.dispatch(record));
+  }
+  const { thread, providerThreads } = yield* threads.getThreadRecords(input.threadId, [
+    "providerThreads",
+  ]);
+  if (thread.deletedAt !== null) {
+    return yield* new ThreadSessionExtrasThreadDeletedError({ threadId: input.threadId });
+  }
+  // Clearing is always allowed, so a thread that moved to another provider can drop its extras.
+  if (threadSessionExtrasAreSet(input.sessionExtras)) {
+    const adapter = yield* assertProviderTakesSessionExtras(thread.modelSelection.instanceId);
+    // The provider may still be unable to bring these extras to the conversation the thread has
+    // started; that fails the set here, visibly, before anything is stored.
+    if (adapter.assertSessionExtras !== undefined) {
+      yield* adapter.assertSessionExtras({
+        providerThread: providerThreads.find(
+          (candidate) => candidate.id === thread.activeProviderThreadId,
+        ),
+        sessionExtras: input.sessionExtras,
+      });
+    }
+  }
   const store = yield* ThreadSessionExtrasStore;
-  // The orchestrator refuses a missing thread or an unsupported provider; `replace` then
-  // restores the previous extras.
-  return yield* store.replace(command.threadId, command.sessionExtras, threads.dispatch(command));
+  return yield* store.replace(input.threadId, input.sessionExtras, threads.dispatch(record));
 });
+
+export type SetSessionExtrasResult = Option.Option<Orchestrator.OrchestratorV2DispatchResult>;
+export type SetSessionExtrasError = Effect.Error<ReturnType<typeof setSessionExtras>>;

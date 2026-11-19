@@ -191,6 +191,23 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
   }),
 );
 
+it.effect("starts a fork and a side chat without the source thread's session extras", () =>
+  Effect.gen(function* () {
+    const sourceRun = makeSourceRun("completed");
+    // The extras live in the secret store under the source's id; a copied flag would claim
+    // extras the fork does not have.
+    const sourceProjection = {
+      ...makeSourceProjection(sourceRun),
+      thread: { ...makeSourceThread(), sessionExtrasSet: true as const },
+    };
+    for (const sideChat of [false, true]) {
+      const result = yield* planFork(sourceRun, sourceProjection, { sideChat });
+      assert.isUndefined(result.targetThread.sessionExtrasSet);
+    }
+    assert.isTrue(sourceProjection.thread.sessionExtrasSet);
+  }),
+);
+
 it.effect("starts a fork without the source thread's pending title regeneration", () =>
   Effect.gen(function* () {
     const sourceRun = makeSourceRun("completed");

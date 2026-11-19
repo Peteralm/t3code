@@ -365,8 +365,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           ...(linkOrigin === undefined ? {} : { linkOrigin }),
           // Kept only alongside linkOrigin: thread.create drops it otherwise.
           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
-          // A thread's launches join its group; a client's launches stand alone.
-          ...(caller === undefined ? {} : { groupedUnderThreadId: caller.id }),
+          // A thread's launches join its group, unless they land in another project, which a group
+          // cannot span; a client's launches stand alone.
+          ...(caller === undefined || caller.projectId !== projectId
+            ? {}
+            : { groupedUnderThreadId: caller.id }),
         }).pipe(
           Effect.mapError((error) => {
             if (error._tag === "AttachmentClaimError") {

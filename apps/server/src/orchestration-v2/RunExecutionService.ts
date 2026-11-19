@@ -2208,7 +2208,8 @@ export const layer: Layer.Layer<
           mcpAppModelContext,
           input.run.threadId,
         );
-        // A thread whose stored extras cannot be read fails to start rather than run without them.
+        // A store that cannot be read fails the start rather than run the thread without its
+        // extras; stored bytes that no longer decode count as none, and the store logs them.
         const sessionExtras = yield* sessionExtrasStore.read(input.run.threadId).pipe(
           Effect.mapError(
             (cause) =>

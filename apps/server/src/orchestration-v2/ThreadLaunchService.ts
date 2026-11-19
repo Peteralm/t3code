@@ -257,6 +257,13 @@ export class ThreadLaunchService extends Context.Service<
       | ThreadManagement.ThreadManagementProviderInstanceDisabledError
     >;
     readonly prepareRun: (input: ThreadLaunchPreparationInput) => Effect.Effect<void>;
+    /** Sets the extras of an existing thread, as `launch` does for a new one. */
+    readonly setSessionExtras: (
+      input: ThreadSessionExtras.SetSessionExtrasInput,
+    ) => Effect.Effect<
+      ThreadSessionExtras.SetSessionExtrasResult,
+      ThreadSessionExtras.SetSessionExtrasError
+    >;
   }
 >()("t3/orchestration-v2/ThreadLaunchService") {}
 
@@ -1389,14 +1396,17 @@ const make = Effect.gen(function* () {
         }
         // Before the first run's preparation is scheduled, so its provider process opens with them.
         if (input.sessionExtras !== undefined) {
-          yield* ThreadSessionExtras.dispatchSet({
-            type: "thread.session-extras.set",
+          yield* ThreadSessionExtras.setSessionExtras({
             commandId: CommandId.make(`${input.commandId}:session-extras`),
             threadId,
             sessionExtras: input.sessionExtras,
           }).pipe(
             Effect.provideService(ThreadManagement.ThreadManagementService, threads),
             Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, sessionExtrasStore),
+            Effect.provideService(
+              ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+              providerAdapters,
+            ),
             Effect.mapError(mapError(input, "update-thread", threadId)),
           );
         }
@@ -1588,12 +1598,20 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const setSessionExtras: ThreadLaunchService["Service"]["setSessionExtras"] = (input) =>
+    ThreadSessionExtras.setSessionExtras(input).pipe(
+      Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+      Effect.provideService(ThreadSessionExtras.ThreadSessionExtrasStore, sessionExtrasStore),
+      Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, providerAdapters),
+    );
+
   return ThreadLaunchService.of({
     launch,
     checkWorktreeBase,
     isNonGitProject,
     retryPreparation,
     prepareRun,
+    setSessionExtras,
   });
 });
 

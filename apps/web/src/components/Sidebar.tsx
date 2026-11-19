@@ -68,8 +68,10 @@ import {
   type OlderSettledScope,
 } from "@t3tools/client-runtime/state/threads";
 import {
+  countBlockRows,
   layoutThreadGroups,
   routeRowOnly,
+  takeBlocksWithinRows,
   type ThreadGroupBlock,
   type ThreadGroupRow,
 } from "@t3tools/client-runtime/state/thread-groups";
@@ -569,12 +571,12 @@ function useSidebarThreads(input: {
         : scopedThreadKey(scopeThreadRef(thread.environmentId, launcherId));
     },
   });
-  const countRows = (blocks: readonly LaunchBlock[]) =>
-    blocks.reduce((total, block) => total + block.rows.length, 0);
+  const countRows = countBlockRows<EnvironmentThreadShell, SidebarSection>;
   const leadThreadOf = (block: LaunchBlock) =>
     block.rows.find((row) => row.key === block.leadKey)!.thread;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
-  // A settled group pages as one entry, listed by the thread that leads it.
+  // A settled group is listed by the thread that leads it, and every thread in it counts toward
+  // the rows the shelf shows, so pages are read until the listed threads fill that count.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
     expanded: settledShelfExpanded,
@@ -583,7 +585,10 @@ function useSidebarThreads(input: {
   const listedSettledBlocks = launchLayout.settled.filter((block) =>
     olderSettledShelf.isListed(leadThreadOf(block)),
   );
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledBlocks.map(leadThreadOf));
+  useOlderSettledShelfGrowth(
+    olderSettledShelf,
+    listedSettledBlocks.flatMap((block) => block.rows.map((row) => row.thread)),
+  );
   // Shelf headers count the threads that render in them. A thread nested
   // under a live group does not count toward its own shelf.
   const shelfThreadCounts = {
@@ -596,7 +601,7 @@ function useSidebarThreads(input: {
   const holdsRouteRow = (block: LaunchBlock) =>
     block.rows.some((row) => row.key === routeRowThreadKey);
   const visibleSettledBlocks = (() => {
-    const visible = listedSettledBlocks.slice(0, settledVisibleCount);
+    const visible = takeBlocksWithinRows(listedSettledBlocks, settledVisibleCount);
     // The open thread must never hide under "Show more".
     if (routeRowThreadKey !== null && !visible.some(holdsRouteRow)) {
       const routeBlock = launchLayout.settled.find(holdsRouteRow);

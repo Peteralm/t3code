@@ -13,7 +13,7 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual, threadSessionExtrasAreSet } from "@t3tools/contracts";
+import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -644,7 +644,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pin.reorder":
     case "thread.active.reorder":
     case "thread.tag.set":
-    case "thread.session-extras.set":
+    case "thread.session-extras.record":
     case "thread.visit":
     case "thread.mark-unread":
     case "thread.metadata.update":
@@ -1798,6 +1798,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     projectionStore
       .findThread(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+
+  /**
+   * A thread joins the group of a live thread in its own project, and never one that already sits
+   * under it, so groups stay a forest that every client can nest without a loop.
+   */
+  const assertGroupTarget = Effect.fn("Orchestrator.assertGroupTarget")(function* (
+    command: { readonly commandId: CommandId; readonly type: string },
+    input: {
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly targetId: ThreadId;
+    },
+  ) {
+    const refuse = (cause: string) =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause,
+      });
+    if (input.targetId === input.threadId) {
+      return yield* refuse(`Thread ${input.threadId} cannot be grouped under itself.`);
+    }
+    const target = yield* findThread(input.targetId);
+    if (target === null || target.deletedAt !== null) {
+      return yield* refuse(
+        `Thread ${input.targetId} does not exist, so nothing can group under it.`,
+      );
+    }
+    if (target.projectId !== input.projectId) {
+      return yield* refuse(`Thread ${input.targetId} belongs to another project.`);
+    }
+    const seen = new Set<ThreadId>([target.id]);
+    let ancestorId = target.groupedUnderThreadId ?? null;
+    while (ancestorId !== null && !seen.has(ancestorId)) {
+      if (ancestorId === input.threadId) {
+        return yield* refuse(
+          `Thread ${input.targetId} already sits under thread ${input.threadId}, so grouping them would make a loop.`,
+        );
+      }
+      seen.add(ancestorId);
+      const ancestor = yield* findThread(ancestorId);
+      ancestorId = ancestor?.groupedUnderThreadId ?? null;
+    }
+  });
 
   /** Side chats live inside their parent, so deleting the parent deletes them too. */
   const liveSideChatIds = Effect.fn("Orchestrator.liveSideChatIds")(
@@ -3757,11 +3801,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    if (command.groupedUnderThreadId === command.threadId) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Thread ${command.threadId} cannot be grouped under itself.`,
+    if (command.groupedUnderThreadId !== undefined) {
+      yield* assertGroupTarget(command, {
+        threadId: command.threadId,
+        projectId: command.projectId,
+        targetId: command.groupedUnderThreadId,
       });
     }
 
@@ -4115,7 +4159,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.unpin"
           | "thread.pin.reorder"
           | "thread.tag.set"
-          | "thread.session-extras.set"
+          | "thread.session-extras.record"
           | "thread.active.reorder"
           | "thread.mark-unread"
           | "thread.metadata.update"
@@ -4153,23 +4197,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Thread ${command.threadId} is deleted.`,
       });
-    }
-    // Clearing is always allowed, so a thread that moved to another provider can drop its extras.
-    if (
-      command.type === "thread.session-extras.set" &&
-      threadSessionExtrasAreSet(command.sessionExtras)
-    ) {
-      const adapter = yield* providerAdapters
-        .get(thread.modelSelection.instanceId)
-        .pipe(mapDispatchError(command));
-      const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-      if (capabilities.sessions.supportsSessionExtras !== true) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `Session extras are supported only for Claude threads; provider ${adapter.driver} cannot take them.`,
-        });
-      }
     }
     if (
       command.type === "thread.pull-request.watch" &&
@@ -4246,14 +4273,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} branch changed before the metadata update could be applied.`,
       });
     }
+    // A null target leaves the group, which needs no check.
     if (
       command.type === "thread.metadata.update" &&
-      command.groupedUnderThreadId === command.threadId
+      command.groupedUnderThreadId !== undefined &&
+      command.groupedUnderThreadId !== null
     ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Thread ${command.threadId} cannot be grouped under itself.`,
+      yield* assertGroupTarget(command, {
+        threadId: command.threadId,
+        projectId: thread.projectId,
+        targetId: command.groupedUnderThreadId,
       });
     }
     if (command.type === "thread.metadata.update" && command.expectedEmpty === true) {
@@ -4829,12 +4858,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: thread.updatedAt,
           };
         }
-        case "thread.session-extras.set": {
+        case "thread.session-extras.record": {
           // Not activity: the thread keeps its place in lists.
           const { sessionExtrasSet: _previous, ...rest } = thread;
-          return threadSessionExtrasAreSet(command.sessionExtras)
-            ? { ...rest, sessionExtrasSet: true }
-            : rest;
+          return command.sessionExtrasSet ? { ...rest, sessionExtrasSet: true } : rest;
         }
         case "thread.tag.set": {
           const current = thread.tags ?? [];
@@ -5311,7 +5338,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.active-reordered" as const;
         case "thread.tag.set":
           return "thread.tags-updated" as const;
-        case "thread.session-extras.set":
+        case "thread.session-extras.record":
           return "thread.session-extras-updated" as const;
         case "thread.mark-unread":
           return "thread.marked-unread" as const;
@@ -5409,7 +5436,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     // Queued even while no session is live: the next process start reads the stored extras anyway.
-    if (command.type === "thread.session-extras.set") {
+    if (command.type === "thread.session-extras.record") {
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
@@ -15235,7 +15262,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.pin.reorder":
       case "thread.active.reorder":
       case "thread.tag.set":
-      case "thread.session-extras.set":
+      case "thread.session-extras.record":
       case "thread.mark-unread":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":

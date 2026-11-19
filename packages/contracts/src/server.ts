@@ -723,7 +723,7 @@ export const ServerConfig = Schema.Struct({
   threadResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
   /** Send window fields only when advertised. */
   threadSnapshotPagination: Schema.optionalKey(Schema.Boolean),
-  /** `launchThread` takes `sessionExtras` and `thread.session-extras.set` dispatches. Older servers drop the field silently and reject the command. */
+  /** `launchThread` takes `sessionExtras` and `orchestration.setThreadSessionExtras` takes them for an existing thread. Older servers drop the field silently and reject the command. */
   threadSessionExtras: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),

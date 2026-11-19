@@ -33,6 +33,7 @@ import {
   checkClaudeProviderStatus,
   makePendingClaudeProvider,
   probeClaudeCapabilities,
+  probeClaudeCliVersion,
   probeClaudeWorkspaceSnapshot,
   type ClaudeCapabilitiesProbe,
 } from "../ClaudeProvider.ts";
@@ -188,9 +189,18 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
-        // Read at each process start; the snapshot exists by the time a turn opens one.
+        // Read at each process start and when extras are set. The snapshot may not have its first
+        // probe yet, so a missing version is asked of the binary itself.
         cliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
-          Effect.map((provider) => provider.version),
+          Effect.flatMap((provider) =>
+            provider.version !== null
+              ? Effect.succeed(provider.version)
+              : probeClaudeCliVersion(effectiveConfig, processEnv).pipe(
+                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                ),
+          ),
         ),
       },
     ).pipe(

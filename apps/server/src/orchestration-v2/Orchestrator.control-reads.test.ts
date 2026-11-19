@@ -965,6 +965,21 @@ it.effect("moves a launched thread out of its launch group and back without acti
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const launcherId = ThreadId.make("thread:launch-group-launcher");
     const threadId = ThreadId.make("thread:launch-group-member");
+    // The launcher has to exist for a thread to group under it.
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-launch-group-launcher"),
+      threadId: launcherId,
+      projectId: ProjectId.make("project:launch-group"),
+      title: "Launcher",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
     yield* orchestrator.dispatch({
       type: "thread.create",
       commandId: CommandId.make("create-launch-group-member"),
@@ -1023,6 +1038,69 @@ it.effect("moves a launched thread out of its launch group and back without acti
     );
     assert.equal(selfCreate._tag, "Failure");
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "groups a thread only under an existing, live thread of its project, without a cycle",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("project:group-target");
+      const create = (name: string, groupedUnderThreadId?: ThreadId, project = projectId) =>
+        orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create-group-target-${name}`),
+          threadId: ThreadId.make(`thread:group-target-${name}`),
+          projectId: project,
+          title: name,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          ...(groupedUnderThreadId === undefined ? {} : { groupedUnderThreadId }),
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      const id = (name: string) => ThreadId.make(`thread:group-target-${name}`);
+      const group = (name: string, groupedUnderThreadId: ThreadId | null) =>
+        orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`group-target-${name}-${groupedUnderThreadId ?? "out"}`),
+          threadId: id(name),
+          groupedUnderThreadId,
+        });
+
+      yield* create("a");
+      yield* create("b", id("a"));
+      yield* create("other", undefined, ProjectId.make("project:group-target-other"));
+      yield* create("gone");
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("delete-group-target-gone"),
+        threadId: id("gone"),
+      });
+
+      // A target that does not exist, is deleted, or lives in another project is refused, on
+      // create and on a later move.
+      for (const target of [id("missing"), id("gone"), id("other")]) {
+        assert.equal((yield* Effect.exit(create(`into-${target}`, target)))._tag, "Failure");
+        assert.equal((yield* Effect.exit(group("b", target)))._tag, "Failure");
+      }
+      // The refused moves left the thread where it was.
+      assert.equal((yield* projections.getThreadShell(id("b")))?.groupedUnderThreadId, id("a"));
+
+      // A cycle is refused: a under b, when b is already under a, or a longer loop through c.
+      assert.equal((yield* Effect.exit(group("a", id("b"))))._tag, "Failure");
+      yield* create("c", id("b"));
+      assert.equal((yield* Effect.exit(group("a", id("c"))))._tag, "Failure");
+      assert.isNull((yield* projections.getThreadShell(id("a")))?.groupedUnderThreadId ?? null);
+
+      // A valid move still works.
+      yield* group("c", id("a"));
+      assert.equal((yield* projections.getThreadShell(id("c")))?.groupedUnderThreadId, id("a"));
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("implements a proposed plan that the command projection leaves out", () =>

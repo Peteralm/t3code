@@ -1,11 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
-import { OrchestrationV2Command, OrchestrationV2ThreadLaunchInput } from "./orchestrationV2.ts";
+import {
+  OrchestrationV2Command,
+  OrchestrationV2SetThreadSessionExtrasInput,
+  OrchestrationV2ThreadLaunchInput,
+} from "./orchestrationV2.ts";
 import { ThreadSessionExtras, threadSessionExtrasAreSet } from "./threadSessionExtras.ts";
 
 const decodeExtras = Schema.decodeUnknownSync(ThreadSessionExtras);
 const decodeCommand = Schema.decodeUnknownSync(OrchestrationV2Command);
+const decodeSetInput = Schema.decodeUnknownSync(OrchestrationV2SetThreadSessionExtrasInput);
 const decodeLaunch = Schema.decodeUnknownSync(OrchestrationV2ThreadLaunchInput);
 const encodeExtras = Schema.encodeSync(ThreadSessionExtras);
 
@@ -56,23 +61,44 @@ describe("ThreadSessionExtras", () => {
     expect(threadSessionExtrasAreSet(decodeExtras({ mcpServers: [server] }))).toBe(true);
   });
 
-  it("decodes the set command and the launch field", () => {
-    const command = decodeCommand({
-      type: "thread.session-extras.set",
+  it("takes extras through the set input, never through a client command", () => {
+    const input = decodeSetInput({
       commandId: "command-1",
       threadId: "thread-1",
       sessionExtras: { mcpServers: [server], appendSystemPrompt: "End with PINEAPPLE." },
     });
-    expect(command.type).toBe("thread.session-extras.set");
+    expect(input.sessionExtras.appendSystemPrompt).toBe("End with PINEAPPLE.");
     expect(() =>
-      decodeCommand({
-        type: "thread.session-extras.set",
+      decodeSetInput({
         commandId: "command-1",
         threadId: "thread-1",
         sessionExtras: { mcpServers: [{ ...server, name: "t3-code" }] },
       }),
     ).toThrow();
+    // A header value in a command would reach the event log, so no client command takes it.
+    expect(() =>
+      decodeCommand({
+        type: "thread.session-extras.set",
+        commandId: "command-1",
+        threadId: "thread-1",
+        sessionExtras: { mcpServers: [server] },
+      }),
+    ).toThrow();
+  });
 
+  it("keeps the record command out of the client union", () => {
+    // No client can mark a thread as having extras that were never stored.
+    expect(() =>
+      decodeCommand({
+        type: "thread.session-extras.record",
+        commandId: "command-1",
+        threadId: "thread-1",
+        sessionExtrasSet: true,
+      }),
+    ).toThrow();
+  });
+
+  it("decodes the launch field", () => {
     const launch = decodeLaunch({
       commandId: "command-2",
       projectId: "project-1",

@@ -495,6 +495,16 @@ export class ProviderAdapterSessionStoppedError extends Schema.TaggedError<Provi
   }
 }
 
+/** The provider cannot honor a thread's session extras; `detail` says what to change. */
+export class ProviderAdapterSessionExtrasError extends Schema.TaggedError<ProviderAdapterSessionExtrasError>()(
+  "ProviderAdapterSessionExtrasError",
+  { driver: ProviderDriverKind, detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterCapabilitiesError,
   ProviderAdapterOpenSessionError,
@@ -516,6 +526,7 @@ export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterEventStreamError,
   ProviderAdapterProtocolError,
   ProviderAdapterSessionStoppedError,
+  ProviderAdapterSessionExtrasError,
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
@@ -834,6 +845,15 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
+    /**
+     * Present only on adapters that take per-thread session extras. Fails when these extras cannot
+     * reach the thread's conversation, so a set fails to the client instead of being ignored later.
+     * `providerThread` is the thread's active one; none means its conversation has not started.
+     */
+    readonly assertSessionExtras?: (input: {
+      readonly providerThread: OrchestrationV2ProviderThread | undefined;
+      readonly sessionExtras: ThreadSessionExtras;
+    }) => Effect.Effect<void, ProviderAdapterV2Error>;
     readonly openSession: (
       input: ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
