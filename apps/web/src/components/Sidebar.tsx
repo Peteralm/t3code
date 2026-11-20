@@ -59,10 +59,14 @@ import {
 import {
   AuthOrchestrationOperateScope,
   type ContextMenuSource,
+  ProjectId,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
+import {
+  resolveListedAncestorThreadRef,
+  type OlderSettledScope,
+} from "@t3tools/client-runtime/state/threads";
 import {
   countBlockRows,
   layoutThreadGroups,
@@ -190,9 +194,11 @@ import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
   groupSidebarThreadsByProject,
-  olderSettledScopes,
+  resolveSidebarFolderGroups,
+  resolveSidebarShelfProjectKeys,
   sidebarFolderExpansionKeys,
   sidebarProjectRefKeys,
+  withoutArchivedProjectThreads,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkUnpinContextMenuItem,
   deleteSelectedThreadEntries,
@@ -385,8 +391,6 @@ interface SidebarThreadPartitionInput {
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   /** Tasks linked environments run for a listed thread; they show under it. */
   readonly delegatedUnderParent: ReadonlySet<string>;
-  /** `environmentId:projectId` of archived projects, whose threads stay hidden. */
-  readonly archivedProjectKeys: ReadonlySet<string>;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
@@ -457,7 +461,6 @@ function useSidebarThreads(input: {
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
-  readonly archivedProjectKeys: ReadonlySet<string>;
   // The projects the Settled shelf reads and counts older threads of; null reads every project.
   readonly shelfProjectKeys: ReadonlySet<string> | null;
   readonly routeRowThreadKey: string | null;
@@ -474,7 +477,6 @@ function useSidebarThreads(input: {
     optimisticDrop,
     threads,
     delegatedUnderParent,
-    archivedProjectKeys,
     shelfProjectKeys,
     routeRowThreadKey,
     folderGroups,
@@ -522,7 +524,6 @@ function useSidebarThreads(input: {
     threads,
     scopedProjectKeys,
     delegatedUnderParent,
-    archivedProjectKeys,
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
@@ -798,19 +799,13 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     threads,
     scopedProjectKeys,
     delegatedUnderParent,
-    archivedProjectKeys,
     serverConfigs,
     optimisticDrop,
     workingShelfEnabled,
     sortActiveBySend,
   } = input;
   const preciseNow = new Date().toISOString();
-  const visible = filterSidebarV2VisibleThreads(
-    threads,
-    scopedProjectKeys,
-    delegatedUnderParent,
-    archivedProjectKeys,
-  );
+  const visible = filterSidebarV2VisibleThreads(threads, scopedProjectKeys, delegatedUnderParent);
   const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
   const pinned: EnvironmentThreadShell[] = [];
   const active: EnvironmentThreadShell[] = [];
@@ -899,6 +894,23 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     visibleThreads: visible,
     snoozeNow: preciseNow,
   };
+}
+
+/** The sidebar's scope per environment: the scoped projects there, or every project. */
+function olderSettledScopes(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+  scopedProjectKeys: ReadonlySet<string> | null,
+): ReadonlyArray<OlderSettledScope> {
+  if (scopedProjectKeys === null) {
+    return environmentIds.map((environmentId) => ({ environmentId, projectIds: null }));
+  }
+  return environmentIds.flatMap((environmentId) => {
+    const prefix = `${environmentId}:`;
+    const projectIds = [...scopedProjectKeys].flatMap((key) =>
+      key.startsWith(prefix) ? [ProjectId.make(key.slice(prefix.length))] : [],
+    );
+    return projectIds.length === 0 ? [] : [{ environmentId, projectIds }];
+  });
 }
 
 function isOptimisticDropReleased(input: {
@@ -1253,10 +1265,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const archivedProjectKeys = new Set(
     projectGroups.filter((project) => project.archived).map((project) => project.projectKey),
   );
-  // Archived projects have no folder, and their threads leave every section.
-  const archivedProjectRefKeys = sidebarProjectRefKeys(
-    projectGroups.filter((project) => project.archived),
-  );
   const chosenProjectScopeKeys = resolveSidebarProjectScopeKeys({
     groups: projectGroups,
     keys: persistedProjectScopeKeys,
@@ -1276,7 +1284,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ),
           ),
         );
-  const threads = useQuietThreadShells();
+  // Archived projects have no folder, and their threads are in no section, route reveal or search.
+  const archivedProjectRefKeys = sidebarProjectRefKeys(
+    projectGroups.filter((project) => project.archived),
+  );
+  const threads = withoutArchivedProjectThreads(useQuietThreadShells(), archivedProjectRefKeys);
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -1525,17 +1537,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     optimisticDrop,
     threads: listedThreads,
     delegatedUnderParent,
-    archivedProjectKeys: archivedProjectRefKeys,
-    // With every project in scope, the Settled shelf asks for the open ones only.
-    shelfProjectKeys:
-      scopedProjectKeys ??
-      (archivedProjectRefKeys.size === 0 ? null : sidebarProjectRefKeys(scopeGroups)),
+    shelfProjectKeys: resolveSidebarShelfProjectKeys({
+      scopedProjectKeys,
+      archivedProjectKeys: archivedProjectRefKeys,
+      openGroups: scopeGroups,
+    }),
     routeRowThreadKey,
-    folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? scopeGroups
-        : scopedProjectGroups
-      : null,
+    folderGroups: resolveSidebarFolderGroups({
+      boringSidebarEnabled,
+      scopedGroups: scopedProjectGroups,
+      openGroups: scopeGroups,
+    }),
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });

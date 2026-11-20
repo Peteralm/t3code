@@ -1,7 +1,7 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
-import { isShownUnderParent, type OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
@@ -21,7 +21,6 @@ import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/sh
 import {
   type ContextMenuItem,
   type EnvironmentId,
-  ProjectId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   type ThreadId,
@@ -689,7 +688,6 @@ export async function deleteSelectedThreadEntries<
 /**
  * `delegatedUnderParent` holds the tasks linked environments run for a thread
  * the sidebar lists, by thread key; they show under that thread, as subagents do.
- * `archivedProjectKeys` holds `environmentId:projectId` of archived projects, whose threads stay hidden.
  */
 export function filterSidebarV2VisibleThreads<
   T extends Pick<SidebarThreadSummary, "archivedAt" | "environmentId" | "id" | "lineage"> & {
@@ -699,12 +697,10 @@ export function filterSidebarV2VisibleThreads<
   threads: readonly T[],
   scopedProjectKeys: ReadonlySet<string> | null,
   delegatedUnderParent: ReadonlySet<string>,
-  archivedProjectKeys?: ReadonlySet<string>,
 ): T[] {
   return threads.filter(
     (thread) =>
       thread.archivedAt === null &&
-      archivedProjectKeys?.has(`${thread.environmentId}:${thread.projectId}`) !== true &&
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
         thread.lineage,
@@ -728,21 +724,37 @@ export function sidebarProjectRefKeys(
   );
 }
 
-/** The sidebar's scope per environment: the scoped projects there, or every project. */
-export function olderSettledScopes(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-  scopedProjectKeys: ReadonlySet<string> | null,
-): ReadonlyArray<OlderSettledScope> {
-  if (scopedProjectKeys === null) {
-    return environmentIds.map((environmentId) => ({ environmentId, projectIds: null }));
-  }
-  return environmentIds.flatMap((environmentId) => {
-    const prefix = `${environmentId}:`;
-    const projectIds = [...scopedProjectKeys].flatMap((key) =>
-      key.startsWith(prefix) ? [ProjectId.make(key.slice(prefix.length))] : [],
-    );
-    return projectIds.length === 0 ? [] : [{ environmentId, projectIds }];
-  });
+/** Threads of archived projects leave the sidebar; with none archived the list is returned as is. */
+export function withoutArchivedProjectThreads<
+  T extends { environmentId: string; projectId: string },
+>(threads: readonly T[], archivedProjectKeys: ReadonlySet<string>): readonly T[] {
+  if (archivedProjectKeys.size === 0) return threads;
+  return threads.filter(
+    (thread) => !archivedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
+  );
+}
+
+/**
+ * The projects the Settled shelf reads and counts older threads of. A chosen scope already holds
+ * open projects only; with every project in scope, an archived one is left out of the read.
+ */
+export function resolveSidebarShelfProjectKeys(input: {
+  scopedProjectKeys: ReadonlySet<string> | null;
+  archivedProjectKeys: ReadonlySet<string>;
+  openGroups: Parameters<typeof sidebarProjectRefKeys>[0];
+}): ReadonlySet<string> | null {
+  if (input.scopedProjectKeys !== null) return input.scopedProjectKeys;
+  return input.archivedProjectKeys.size === 0 ? null : sidebarProjectRefKeys(input.openGroups);
+}
+
+/** Boring mode's folders: the chosen projects, or every open project. Archived ones get none. */
+export function resolveSidebarFolderGroups<T>(input: {
+  boringSidebarEnabled: boolean;
+  scopedGroups: readonly T[];
+  openGroups: readonly T[];
+}): readonly T[] | null {
+  if (!input.boringSidebarEnabled) return null;
+  return input.scopedGroups.length === 0 ? input.openGroups : input.scopedGroups;
 }
 
 export function buildBulkTitleRegenerationContextMenuItem(input: {

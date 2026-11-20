@@ -9,11 +9,12 @@ import { AsyncResult } from "effect/reactivity";
 import {
   shouldCreateNewThreadInCurrentProject,
   deleteSelectedThreadEntries,
-  filterSidebarV2VisibleThreads,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
-  olderSettledScopes,
+  resolveSidebarFolderGroups,
+  resolveSidebarShelfProjectKeys,
   sidebarProjectRefKeys,
+  withoutArchivedProjectThreads,
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
@@ -47,6 +48,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-sort";
 import { resolveProjectExpanded } from "../uiStateStore";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { unloadedOlderSettledCount } from "@t3tools/client-runtime/state/threads";
 import {
   EnvironmentId,
@@ -847,22 +849,31 @@ describe("sortSidebarV2ProjectGroups", () => {
   });
 });
 
-describe("filterSidebarV2VisibleThreads with archived projects", () => {
+describe("archived projects in the sidebar", () => {
   const remoteEnvironmentId = EnvironmentId.make("environment-remote");
   const archivedProjectId = ProjectId.make("project-archived");
   const openProjectId = ProjectId.make("project-open");
-  const archivedProjectKeys = new Set([`${localEnvironmentId}:${archivedProjectId}`]);
+  const scopeProjectId = ProjectId.make("project-scope");
+  const group = (projectId: ProjectId, archived: boolean) => ({
+    projectKey: projectId,
+    archived,
+    pinned: false,
+    memberProjectRefs: [{ environmentId: localEnvironmentId, projectId }],
+  });
+  const groups = [
+    group(archivedProjectId, true),
+    group(openProjectId, false),
+    group(scopeProjectId, false),
+  ];
+  const archivedKeys = sidebarProjectRefKeys(groups.filter((entry) => entry.archived));
+  const openGroups = pickableProjectGroups(groups);
   const sections = {
     active: {},
     pinned: { pinnedAt: "2026-03-09T10:06:00.000Z" },
     snoozed: { snoozedUntil: "2099-01-01T00:00:00.000Z", snoozedAt: "2026-03-09T10:06:00.000Z" },
     settled: { settledOverride: "settled" as const, settledAt: "2026-03-09T10:06:00.000Z" },
   };
-  const threadsIn = (
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    prefix: string,
-  ): Thread[] =>
+  const threadsIn = (environmentId: EnvironmentId, projectId: ProjectId, prefix: string) =>
     Object.entries(sections).map(([section, fields]) => ({
       ...makeThread({ id: ThreadId.make(`${prefix}-${section}`), environmentId, projectId }),
       ...fields,
@@ -873,127 +884,119 @@ describe("filterSidebarV2VisibleThreads with archived projects", () => {
     // The same project id in another environment is another project.
     ...threadsIn(remoteEnvironmentId, archivedProjectId, "remote"),
   ];
-  const ids = (list: readonly Thread[]) => list.map((thread) => thread.id);
+  const ids = (list: readonly { id: ThreadId }[]) => list.map((thread) => thread.id);
 
-  it("hides an archived project's threads from every section, and nothing else", () => {
-    const visible = filterSidebarV2VisibleThreads(threads, null, new Set(), archivedProjectKeys);
+  it("drops an archived project's threads from every section, and nothing else", () => {
+    const listed = withoutArchivedProjectThreads(threads, archivedKeys);
 
-    expect(ids(visible)).toEqual([
+    expect(ids(listed)).toEqual([
       ...ids(threadsIn(localEnvironmentId, openProjectId, "open")),
       ...ids(threadsIn(remoteEnvironmentId, archivedProjectId, "remote")),
     ]);
-    expect(ids(visible).filter((id) => id.startsWith("archived-"))).toEqual([]);
+    // With nothing archived the list is the same array, so memoized readers keep their inputs.
+    expect(withoutArchivedProjectThreads(threads, new Set())).toBe(threads);
   });
 
-  it("changes nothing without archived projects", () => {
-    expect(filterSidebarV2VisibleThreads(threads, null, new Set())).toHaveLength(threads.length);
-    expect(filterSidebarV2VisibleThreads(threads, null, new Set(), new Set())).toHaveLength(
-      threads.length,
-    );
-  });
+  it("gives archived projects no folder, in either scope", () => {
+    const folders = (scopedGroups: typeof groups) =>
+      resolveSidebarFolderGroups({ boringSidebarEnabled: true, scopedGroups, openGroups })?.map(
+        (entry) => entry.projectKey,
+      );
 
-  it("leaves an archived project no folder in boring mode, and no row in the flat list", () => {
-    const groups = [
-      {
-        projectKey: "archived",
-        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: archivedProjectId }],
-      },
-      {
-        projectKey: "open",
-        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: openProjectId }],
-      },
-    ];
-    const visible = filterSidebarV2VisibleThreads(threads, null, new Set(), archivedProjectKeys);
-
-    // Boring mode folds the active threads by project, dropping folders with none.
-    const folders = groupSidebarThreadsByProject(
-      groups,
-      visible.filter((thread) => thread.id.endsWith("-active")),
-      () => false,
-    );
-    expect(folders.map((folder) => folder.group.projectKey)).toEqual(["open"]);
-    // The flat list is the visible threads themselves.
+    expect(folders([])).toEqual([openProjectId, scopeProjectId]);
+    expect(folders([group(scopeProjectId, false)])).toEqual([scopeProjectId]);
     expect(
-      visible.some(
-        (thread) =>
-          thread.projectId === archivedProjectId && thread.environmentId === localEnvironmentId,
-      ),
-    ).toBe(false);
+      resolveSidebarFolderGroups({ boringSidebarEnabled: false, scopedGroups: [], openGroups }),
+    ).toBeNull();
   });
-});
 
-describe("Settled shelf count with an archived project", () => {
-  const archivedProjectId = ProjectId.make("project-archived");
-  const openProjectId = ProjectId.make("project-open");
-  const groups = [
-    {
-      archived: true,
-      memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: archivedProjectId }],
-    },
-    {
-      archived: false,
-      memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: openProjectId }],
-    },
-  ];
-  // The server counts 115 older settled threads in the archived project and 12 in the open one.
-  const olderSettled = () => ({
-    before: "2026-03-01T00:00:00.000Z",
-    beforeMs: Date.parse("2026-03-01T00:00:00.000Z"),
-    counts: new Map([
-      [archivedProjectId, 115],
-      [openProjectId, 12],
-    ]),
-  });
-  // The client holds two older rows of each project.
-  const held = [archivedProjectId, openProjectId].flatMap((projectId) =>
-    [1, 2].map((index) => ({
+  it("scopes the Settled shelf to open projects, and counts what the list can show", () => {
+    const shelfKeys = (scopedProjectKeys: ReadonlySet<string> | null, archived = archivedKeys) =>
+      resolveSidebarShelfProjectKeys({
+        scopedProjectKeys,
+        archivedProjectKeys: archived,
+        openGroups,
+      });
+    const chosen = new Set([`${localEnvironmentId}:${scopeProjectId}`]);
+
+    expect(shelfKeys(chosen)).toBe(chosen);
+    expect(shelfKeys(null, new Set())).toBeNull();
+    const open = shelfKeys(null)!;
+    expect([...open].sort()).toEqual([
+      `${localEnvironmentId}:${openProjectId}`,
+      `${localEnvironmentId}:${scopeProjectId}`,
+    ]);
+
+    // The server counts 115 older settled threads in the archived project and 12 in the open one.
+    const olderSettled = () => ({
+      before: "2026-03-01T00:00:00.000Z",
+      beforeMs: Date.parse("2026-03-01T00:00:00.000Z"),
+      counts: new Map([
+        [archivedProjectId, 115],
+        [openProjectId, 12],
+      ]),
+    });
+    // The client holds two older rows of each of them; only the open project's reach the shelf.
+    const held = withoutArchivedProjectThreads(
+      [archivedProjectId, openProjectId].flatMap((projectId) =>
+        [1, 2].map((index) => ({
+          environmentId: localEnvironmentId,
+          projectId,
+          source: {
+            id: ThreadId.make(`${projectId}-${index}`),
+            projectId,
+            lineage: { rootThreadId: null, parentThreadId: null, relationshipToParent: null },
+            settledOverride: "settled",
+            settledAt: DateTime.makeUnsafe("2026-02-01T00:00:00.000Z"),
+          } as unknown as OrchestrationV2ThreadShell,
+        })),
+      ),
+      archivedKeys,
+    );
+    const scope = (keys: ReadonlySet<string>) => ({
       environmentId: localEnvironmentId,
-      projectId,
-      id: ThreadId.make(`${projectId}-${index}`),
-      archivedAt: null,
-      lineage: {
-        rootThreadId: ThreadId.make(`${projectId}-${index}`),
-        parentThreadId: null,
-        relationshipToParent: null,
-      },
-      source: {
-        id: ThreadId.make(`${projectId}-${index}`),
-        projectId,
-        lineage: {
-          rootThreadId: ThreadId.make(`${projectId}-${index}`),
-          parentThreadId: null,
-          relationshipToParent: null,
-        },
-        settledOverride: "settled",
-        settledAt: DateTime.makeUnsafe("2026-02-01T00:00:00.000Z"),
-      } as unknown as OrchestrationV2ThreadShell,
-    })),
-  );
-  const unloaded = (shelfKeys: ReadonlySet<string> | null) =>
-    unloadedOlderSettledCount({
-      olderSettled,
-      scopes: olderSettledScopes([localEnvironmentId], shelfKeys),
-      threads: filterSidebarV2VisibleThreads(
-        held,
-        null,
-        new Set(),
-        sidebarProjectRefKeys(groups.filter((group) => group.archived)),
+      projectIds: [...keys].map((key) =>
+        ProjectId.make(key.slice(`${localEnvironmentId}:`.length)),
       ),
     });
-
-  it("counts only the rows the shelf can list", () => {
-    const open = sidebarProjectRefKeys(groups.filter((group) => !group.archived));
-    const listedRows = held.filter((thread) => thread.projectId === openProjectId).length;
-
-    // Ten rows are still on the server for the open project, so the header and the rows agree.
-    expect(unloaded(open)).toBe(12 - listedRows);
-    expect(olderSettledScopes([localEnvironmentId], open)).toEqual([
-      { environmentId: localEnvironmentId, projectIds: [openProjectId] },
-    ]);
+    expect(held).toHaveLength(2);
+    // Ten rows are still on the server for the open project: header and rows agree.
+    expect(
+      unloadedOlderSettledCount({
+        olderSettled,
+        scopes: [scope(open)],
+        threads: held,
+      }),
+    ).toBe(12 - held.length);
+    // Reading every project would add the archived project's 115, which no row ever shows.
+    expect(
+      unloadedOlderSettledCount({
+        olderSettled,
+        scopes: [{ environmentId: localEnvironmentId, projectIds: null }],
+        threads: held,
+      }),
+    ).toBe(115 + 12 - held.length);
   });
 
-  it("would count the archived project's threads when every project is read", () => {
-    expect(unloaded(null)).toBe(115 + 12 - 2);
+  it("keeps the chosen scope when the open thread belongs to an archived project", () => {
+    const scopedProjectKeys = new Set([`${localEnvironmentId}:${scopeProjectId}`]);
+    const archivedThread = threads[0]!;
+    const keyOf = (thread: Pick<Thread, "environmentId" | "id">) =>
+      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const resolve = (listed: readonly Thread[]) =>
+      resolveSidebarRouteReveal({
+        reveal: { observedKey: null, pendingKey: null },
+        routeKey: keyOf(archivedThread),
+        routeKeyInPlace: false,
+        isSearching: false,
+        scopedProjectKeys,
+        delegatedUnderParent: new Set(),
+        findThread: (key) => listed.find((thread) => keyOf(thread) === key),
+      });
+
+    // Widening to all projects would not list the thread either, so the reveal never sees it.
+    expect(resolve(withoutArchivedProjectThreads(threads, archivedKeys)).widensScope).toBe(false);
+    expect(resolve(threads).widensScope).toBe(true);
   });
 });
 
