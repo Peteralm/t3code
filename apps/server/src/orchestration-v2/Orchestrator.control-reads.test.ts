@@ -1020,6 +1020,7 @@ it.effect("moves a launched thread out of its launch group and back without acti
       }),
     );
     assert.equal(selfLaunch._tag, "Failure");
+    // A launch's group is picked by the server, so a bad one is dropped instead of refused.
     const selfCreate = yield* Effect.exit(
       orchestrator.dispatch({
         type: "thread.create",
@@ -1037,7 +1038,11 @@ it.effect("moves a launched thread out of its launch group and back without acti
         groupedUnderThreadId: ThreadId.make("thread:launch-group-self"),
       }),
     );
-    assert.equal(selfCreate._tag, "Failure");
+    assert.equal(selfCreate._tag, "Success");
+    assert.isNull(
+      (yield* projections.getThreadShell(ThreadId.make("thread:launch-group-self")))
+        ?.groupedUnderThreadId ?? null,
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1083,10 +1088,13 @@ it.effect(
         threadId: id("gone"),
       });
 
-      // A target that does not exist, is deleted, or lives in another project is refused, on
-      // create and on a later move.
+      // A target that does not exist, is deleted, or lives in another project is refused when a
+      // user moves a thread there; a launch that names one starts ungrouped instead.
       for (const target of [id("missing"), id("gone"), id("other")]) {
-        assert.equal((yield* Effect.exit(create(`into-${target}`, target)))._tag, "Failure");
+        assert.equal((yield* Effect.exit(create(`into-${target}`, target)))._tag, "Success");
+        assert.isNull(
+          (yield* projections.getThreadShell(id(`into-${target}`)))?.groupedUnderThreadId ?? null,
+        );
         assert.equal((yield* Effect.exit(group("b", target)))._tag, "Failure");
       }
       // The refused moves left the thread where it was.

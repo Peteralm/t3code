@@ -102,6 +102,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
+import { dispatchFailure } from "../mcp/threadAccess.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadSessionExtrasMemory from "./testkit/ThreadSessionExtrasMemory.ts";
@@ -1291,6 +1292,14 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
       }),
     );
 
+  // The Sidebar's "add thread to group".
+  const joinCommand = (threadId: ThreadId, groupedUnderThreadId: ThreadId) => ({
+    type: "thread.metadata.update" as const,
+    commandId: CommandId.make(`${threadId}-join-${groupedUnderThreadId}`),
+    threadId,
+    groupedUnderThreadId,
+  });
+
   // A command that checks its group target in `findThread` stops once it has read the mover.
   const pauseAfterReadingMover = (
     pause: Effect.Effect<void>,
@@ -1395,28 +1404,49 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
           setup: ({ create }) => create("joiner"),
           pauseAt: pauseAfterReadingMover,
           intrude: ({ mover, thread }) =>
-            dispatchOutcome({
-              type: "thread.metadata.update",
-              commandId: CommandId.make("group-race-update-join"),
-              threadId: thread("joiner"),
-              groupedUnderThreadId: mover,
-            }),
+            Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              return yield* orchestrator.dispatch(joinCommand(thread("joiner"), mover));
+            }).pipe(
+              Effect.match({
+                onSuccess: () => "done",
+                // What an MCP caller sees, then what the client's toast shows.
+                onFailure: (error) =>
+                  `${error._tag}: ${dispatchFailure(error).message} / ${userFacingDispatchErrorMessage(error)}`,
+              }),
+            ),
         });
-        assert.equal(
-          race.outcome,
-          `Thread ${race.thread("mover")} belongs to another project, so thread ${race.thread("joiner")} cannot be grouped under it.`,
-        );
+        const reason = `Thread ${race.thread("mover")} belongs to another project, so thread ${race.thread("joiner")} cannot be grouped under it.`;
+        assert.equal(race.outcome, `OrchestratorCommandRejectedError: ${reason} / ${reason}`);
         const joiner = yield* race.projections.getThreadShell(race.thread("joiner"));
         assert.isNull(joiner?.groupedUnderThreadId ?? null);
+
+        // The rejection is the command's receipt, like any other refused command.
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const retried = yield* orchestrator
+          .dispatch(joinCommand(race.thread("joiner"), race.thread("mover")))
+          .pipe(Effect.flip);
+        assert.equal(retried._tag, "OrchestratorCommandPreviouslyRejectedError");
       }),
   );
 
-  it.effect("a thread created into a group that moved project meanwhile is refused", () =>
+  it.effect("a thread launched into a group that moved project meanwhile starts ungrouped", () =>
     Effect.gen(function* () {
       const race = yield* groupMoveRace({
         name: "create",
         setup: () => Effect.void,
-        pauseAt: pauseAfterReadingMover,
+        // The launch checks that its id is free, then waits while the group moves.
+        pauseAt: (pause, { projections, thread }) => {
+          const find = projections.findThread;
+          const spy = vi
+            .spyOn(projections, "findThread")
+            .mockImplementation((threadId) =>
+              find(threadId).pipe(
+                Effect.tap(() => (threadId === thread("spawned") ? pause : Effect.void)),
+              ),
+            );
+          return () => spy.mockRestore();
+        },
         intrude: ({ mover, scratchProjectId, thread }) =>
           dispatchOutcome({
             type: "thread.create",
@@ -1434,11 +1464,54 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
             groupedUnderThreadId: mover,
           }),
       });
-      assert.equal(
-        race.outcome,
-        `Thread ${race.thread("mover")} belongs to another project, so thread ${race.thread("spawned")} cannot be grouped under it.`,
-      );
-      assert.isNull(yield* race.projections.getThreadShell(race.thread("spawned")));
+      assert.equal(race.outcome, "done");
+      const spawned = yield* race.projections.getThreadShell(race.thread("spawned"));
+      assert.equal(spawned?.projectId, race.scratchProjectId);
+      assert.isNull(spawned?.groupedUnderThreadId ?? null);
+    }),
+  );
+
+  it.effect("deleting a thread releases the threads grouped under it", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("group-delete-project");
+      yield* projects.create({
+        commandId: CommandId.make("group-delete-project-create"),
+        projectId,
+        title: "Group delete",
+        workspaceRoot: "/work/group-delete",
+      });
+      const top = ThreadId.make("group-delete-top");
+      const child = ThreadId.make("group-delete-child");
+      for (const threadId of [top, child]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}-create`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId,
+          title: threadId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+      yield* orchestrator.dispatch(joinCommand(child, top));
+      assert.equal((yield* projections.getThreadShell(child))?.groupedUnderThreadId, top);
+
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("group-delete-top-delete"),
+        threadId: top,
+      });
+      const released = yield* projections.getThreadShell(child);
+      assert.isNull(released?.groupedUnderThreadId ?? null);
+      assert.isNull(released?.deletedAt ?? null);
     }),
   );
 

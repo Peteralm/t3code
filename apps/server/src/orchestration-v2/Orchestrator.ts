@@ -206,6 +206,7 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { type ThreadGroupProblem, threadGroupProblemMessage } from "./ThreadGroupInvariant.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -1800,8 +1801,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
   /**
-   * A thread joins the group of a live thread in its own project, and never one that already sits
-   * under it, so groups stay a forest that every client can nest without a loop.
+   * A thread a user moves into a group joins a live thread in its own project, and never one that
+   * already sits under it, so groups stay a forest that every client can nest without a loop. The
+   * event sink checks the same rule again when the change is written.
    */
   const assertGroupTarget = Effect.fn("Orchestrator.assertGroupTarget")(function* (
     command: { readonly commandId: CommandId; readonly type: string },
@@ -1811,35 +1813,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly targetId: ThreadId;
     },
   ) {
-    const refuse = (cause: string) =>
+    const refuse = (problem: ThreadGroupProblem) =>
       new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause,
+        cause: threadGroupProblemMessage(problem, input.threadId, input.targetId),
       });
-    if (input.targetId === input.threadId) {
-      return yield* refuse(`Thread ${input.threadId} cannot be grouped under itself.`);
-    }
+    if (input.targetId === input.threadId) return yield* refuse("itself");
     const target = yield* findThread(input.targetId);
-    if (target === null || target.deletedAt !== null) {
-      return yield* refuse(
-        `Thread ${input.targetId} does not exist, so nothing can group under it.`,
-      );
-    }
-    if (target.projectId !== input.projectId) {
-      return yield* refuse(`Thread ${input.targetId} belongs to another project.`);
-    }
+    if (target === null || target.deletedAt !== null) return yield* refuse("missing");
+    if (target.projectId !== input.projectId) return yield* refuse("another-project");
     const seen = new Set<ThreadId>([target.id]);
     let ancestorId = target.groupedUnderThreadId ?? null;
     while (ancestorId !== null && !seen.has(ancestorId)) {
-      if (ancestorId === input.threadId) {
-        return yield* refuse(
-          `Thread ${input.targetId} already sits under thread ${input.threadId}, so grouping them would make a loop.`,
-        );
-      }
+      if (ancestorId === input.threadId) return yield* refuse("loop");
       seen.add(ancestorId);
       const ancestor = yield* findThread(ancestorId);
-      ancestorId = ancestor?.groupedUnderThreadId ?? null;
+      ancestorId =
+        ancestor === null || ancestor.deletedAt !== null
+          ? null
+          : (ancestor.groupedUnderThreadId ?? null);
     }
   });
 
@@ -3801,14 +3794,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    if (command.groupedUnderThreadId !== undefined) {
-      yield* assertGroupTarget(command, {
-        threadId: command.threadId,
-        projectId: command.projectId,
-        targetId: command.groupedUnderThreadId,
-      });
-    }
-
+    // The server picks this group (the launching thread), so it is never refused: the event sink
+    // writes the thread ungrouped when that thread is gone or in another project by then.
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     const thread: OrchestrationV2AppThread = {
@@ -15800,6 +15787,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        // Only a group the user picks is theirs to be refused; inherited ones are written ungrouped.
+        ...(command.type === "thread.metadata.update" && command.groupedUnderThreadId != null
+          ? {
+              requestedGroup: {
+                threadId: command.threadId,
+                groupedUnderThreadId: command.groupedUnderThreadId,
+              },
+            }
+          : {}),
       })
       .pipe(
         Effect.mapError(
@@ -15812,6 +15808,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+    // The write itself refused the command, for a reason the plan could not see yet.
+    if (committed.receipt.status === "rejected" && !committed.replayed) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: committed.receipt.error ?? "Rejected.",
+      });
+    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,

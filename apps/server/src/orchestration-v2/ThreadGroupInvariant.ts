@@ -1,13 +1,12 @@
-import {
-  type EventId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2DomainEvent,
-  type ProjectId,
+import type {
+  EventId,
+  OrchestrationV2AppThread,
+  OrchestrationV2DomainEvent,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
 import type { IdAllocatorV2Error } from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
@@ -28,26 +27,44 @@ const ungrouped = (event: ThreadRowEvent): ThreadRowEvent => ({
   payload: { ...event.payload, groupedUnderThreadId: null },
 });
 
-/** A command asked for a group the write could not keep. */
-export class ThreadGroupRefusedError extends Schema.TaggedError<ThreadGroupRefusedError>()(
-  "ThreadGroupRefusedError",
-  {
-    threadId: ThreadId,
-    groupedUnderThreadId: ThreadId,
-    reason: Schema.Literals(["another-project", "loop"]),
-  },
-) {
-  override get message(): string {
-    return this.reason === "loop"
-      ? `Thread ${this.groupedUnderThreadId} already sits under thread ${this.threadId}, so grouping them would make a loop.`
-      : `Thread ${this.groupedUnderThreadId} belongs to another project, so thread ${this.threadId} cannot be grouped under it.`;
+/** Why a thread cannot sit under the thread it names as its group. */
+export type ThreadGroupProblem = "itself" | "missing" | "another-project" | "loop";
+
+/** The reason a refused group change gives its caller. */
+export const threadGroupProblemMessage = (
+  problem: ThreadGroupProblem,
+  threadId: ThreadId,
+  groupedUnderThreadId: ThreadId,
+): string => {
+  switch (problem) {
+    case "itself":
+      return `Thread ${threadId} cannot be grouped under itself.`;
+    case "missing":
+      return `Thread ${groupedUnderThreadId} does not exist, so nothing can group under it.`;
+    case "another-project":
+      return `Thread ${groupedUnderThreadId} belongs to another project, so thread ${threadId} cannot be grouped under it.`;
+    case "loop":
+      return `Thread ${groupedUnderThreadId} already sits under thread ${threadId}, so grouping them would make a loop.`;
   }
+};
+
+/** A group that a user asked for by name; the write refuses the command instead of dropping it. */
+export interface RequestedThreadGroup {
+  readonly threadId: ThreadId;
+  readonly groupedUnderThreadId: ThreadId;
+}
+
+export interface ThreadGroupWrite {
+  readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+  /** Why the requested group cannot be kept. When set, nothing of the write may be stored. */
+  readonly refusal: string | null;
 }
 
 /**
- * Keeps groups well formed for every write, inside the one-at-a-time write transaction: no group
- * across projects, no loop (chains are fine). An offending row is written ungrouped, and a thread
- * that changes project releases the threads grouped under it.
+ * Keeps groups well formed for every write, inside the one-at-a-time write transaction: a live
+ * thread sits only under a live thread of its own project, and never in a loop (chains are fine).
+ * An offending row is written ungrouped, and a thread that is deleted or changes project releases
+ * the threads grouped under it.
  */
 export const makeThreadGroupInvariant = (
   projectionStore: Pick<
@@ -59,15 +76,15 @@ export const makeThreadGroupInvariant = (
   >,
   allocateEventId: (threadId: ThreadId) => Effect.Effect<EventId, IdAllocatorV2Error>,
 ) => {
-  // `refuseGroupOf` is the thread whose group the command asked for: if that group is dropped,
-  // the write fails instead, so the caller learns it. Other rows are fixed quietly.
-  const enforce = Effect.fnUntraced(function* (
+  const write = Effect.fnUntraced(function* (
     events: ReadonlyArray<OrchestrationV2DomainEvent>,
-    options: { readonly refuseGroupOf?: ThreadId } = {},
+    requested?: RequestedThreadGroup,
   ) {
     const rowEvents = events.filter(isThreadRowEvent);
-    if (rowEvents.length === 0) return events;
+    if (rowEvents.length === 0) return { events, refusal: null } satisfies ThreadGroupWrite;
 
+    // The project of each live thread once the events so far are applied; a missing entry is a
+    // thread that does not exist or is deleted.
     const projectOf = new Map<ThreadId, ProjectId>();
     const stored = yield* projectionStore.getThreadLinkMetadata([
       ...new Set(
@@ -104,47 +121,55 @@ export const makeThreadGroupInvariant = (
       return false;
     });
 
+    const problemOf = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      projectId: ProjectId,
+      groupId: ThreadId,
+    ) {
+      if (groupId === threadId) return "itself" as const;
+      const groupProjectId = projectOf.get(groupId);
+      if (groupProjectId === undefined) return "missing" as const;
+      if (groupProjectId !== projectId) return "another-project" as const;
+      return (yield* chainReaches(groupId, threadId)) ? ("loop" as const) : null;
+    });
+
     for (const event of events) {
       if (!isThreadRowEvent(event)) {
         written.push(event);
         continue;
       }
       const { id: threadId, groupedUnderThreadId: groupId, projectId } = event.payload;
-      const groupProjectId = groupId == null ? undefined : projectOf.get(groupId);
-      const reason =
-        groupId == null
-          ? null
-          : groupProjectId !== undefined && groupProjectId !== projectId
-            ? ("another-project" as const)
-            : (yield* chainReaches(groupId, threadId))
-              ? ("loop" as const)
-              : null;
-      if (reason !== null && groupId != null && threadId === options.refuseGroupOf) {
-        const previous = groupOf.has(threadId)
-          ? groupOf.get(threadId)
-          : yield* projectionStore.findGroupedUnderThreadId(threadId);
-        if (previous !== groupId) {
-          return yield* new ThreadGroupRefusedError({
-            threadId,
-            groupedUnderThreadId: groupId,
-            reason,
-          });
-        }
+      const live = event.payload.deletedAt === null;
+      const problem = groupId == null ? null : yield* problemOf(threadId, projectId, groupId);
+      if (
+        problem !== null &&
+        groupId != null &&
+        requested?.threadId === threadId &&
+        requested.groupedUnderThreadId === groupId
+      ) {
+        return {
+          events: [],
+          refusal: threadGroupProblemMessage(problem, threadId, groupId),
+        } satisfies ThreadGroupWrite;
       }
-      const row = reason === null ? event : ungrouped(event);
+      const row = problem === null ? event : ungrouped(event);
       written.push(row);
       writtenIndex.set(threadId, written.length - 1);
-      groupOf.set(threadId, row.payload.groupedUnderThreadId ?? null);
+      groupOf.set(threadId, live ? (row.payload.groupedUnderThreadId ?? null) : null);
+
       const previousProjectId = projectOf.get(threadId);
-      projectOf.set(threadId, projectId);
-      if (previousProjectId === undefined || previousProjectId === projectId) continue;
+      if (live) projectOf.set(threadId, projectId);
+      else projectOf.delete(threadId);
+      // Only a thread that was live before and is now deleted or elsewhere releases its children.
+      if (previousProjectId === undefined || (live && previousProjectId === projectId)) continue;
+      const childStays = (childProjectId: ProjectId) => live && childProjectId === projectId;
 
       for (const [childId, index] of writtenIndex) {
         const child = written[index] as ThreadRowEvent;
         if (
           childId !== threadId &&
           child.payload.groupedUnderThreadId === threadId &&
-          child.payload.projectId !== projectId
+          !childStays(child.payload.projectId)
         ) {
           written[index] = ungrouped(child);
           groupOf.set(childId, null);
@@ -154,7 +179,7 @@ export const makeThreadGroupInvariant = (
         if (rewrittenInBatch.has(childId) || releasedIds.has(childId)) continue;
         const child = yield* projectionStore.findThread(childId);
         if (child === null || child.groupedUnderThreadId !== threadId) continue;
-        if (child.projectId === projectId) continue;
+        if (childStays(child.projectId)) continue;
         releasedIds.add(childId);
         groupOf.set(childId, null);
         released.push({
@@ -167,8 +192,11 @@ export const makeThreadGroupInvariant = (
         });
       }
     }
-    return released.length === 0 ? written : [...written, ...released];
+    return {
+      events: released.length === 0 ? written : [...written, ...released],
+      refusal: null,
+    } satisfies ThreadGroupWrite;
   });
 
-  return { enforce };
+  return { write };
 };

@@ -17,7 +17,6 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { ThreadGroupRefusedError } from "./ThreadGroupInvariant.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
@@ -359,52 +358,67 @@ it.effect("writes the second of two threads grouped under each other in one writ
 );
 
 const regroupCommand = (
-  commandType: string,
   thread: OrchestrationV2AppThread,
   now: DateTime.Utc,
-  commandId = "regroup",
+  options: { readonly commandId?: string; readonly requested?: boolean } = {},
 ) => ({
-  commandId: CommandId.make(commandId),
-  commandType,
+  commandId: CommandId.make(options.commandId ?? "regroup"),
+  commandType: "thread.metadata.update",
   threadId: thread.id,
   acceptedAt: now,
   effects: [],
   events: [threadEvent("thread.metadata-updated", thread, now)],
+  ...(options.requested === true && thread.groupedUnderThreadId != null
+    ? {
+        requestedGroup: {
+          threadId: thread.id,
+          groupedUnderThreadId: thread.groupedUnderThreadId,
+        },
+      }
+    : {}),
 });
 
-it.effect("fails a command that asks for a group the write cannot keep, and keeps nothing", () =>
-  Effect.gen(function* () {
-    const sink = yield* EventSink.EventSinkV2;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const now = yield* DateTime.now;
-    const a = makeThread("a", "project-a", now);
-    const target = makeThread("target", "project-b", now);
-    yield* sink.write({
-      events: [threadEvent("thread.created", a, now), threadEvent("thread.created", target, now)],
-    });
-    const asked = { ...a, groupedUnderThreadId: target.id };
+it.effect(
+  "rejects a requested group the write cannot keep with a receipt that gives the reason",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const a = makeThread("a", "project-a", now);
+      const target = makeThread("target", "project-b", now);
+      yield* sink.write({
+        events: [threadEvent("thread.created", a, now), threadEvent("thread.created", target, now)],
+      });
+      const asked = { ...a, groupedUnderThreadId: target.id };
 
-    const refused = yield* sink
-      .commitCommand(regroupCommand("thread.metadata.update", asked, now))
-      .pipe(Effect.flip);
-    assert.instanceOf(refused.cause, ThreadGroupRefusedError);
-    assert.equal((refused.cause as ThreadGroupRefusedError).reason, "another-project");
-    assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
+      const refused = yield* sink.commitCommand(regroupCommand(asked, now, { requested: true }));
+      assert.isFalse(refused.committed);
+      assert.isFalse(refused.replayed);
+      assert.equal(refused.receipt.status, "rejected");
+      assert.equal(
+        refused.receipt.error,
+        "Thread target belongs to another project, so thread a cannot be grouped under it.",
+      );
+      assert.deepEqual(refused.storedEvents, []);
+      assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
 
-    // The refusal left no receipt, so the same command id can still be used.
-    const retried = yield* sink.commitCommand(regroupCommand("thread.metadata.update", a, now));
-    assert.isTrue(retried.committed);
+      // A retry of the same command finds the rejection instead of trying again.
+      const replayed = yield* sink.commitCommand(regroupCommand(asked, now, { requested: true }));
+      assert.isTrue(replayed.replayed);
+      assert.deepEqual(replayed.receipt, refused.receipt);
 
-    // A command that did not ask for the group (a fork inherits it) is fixed quietly.
-    const inherited = yield* sink.commitCommand(
-      regroupCommand("thread.fork", asked, now, "inherit"),
-    );
-    assert.isTrue(inherited.committed);
-    assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
-  }).pipe(Effect.provide(layer)),
+      // The same row without a requested group (a fork or a launch inherits it) is fixed quietly.
+      const inherited = yield* sink.commitCommand(
+        regroupCommand(asked, now, { commandId: "inherit" }),
+      );
+      assert.isTrue(inherited.committed);
+      assert.equal(inherited.receipt.status, "accepted");
+      assert.isNull((yield* projections.getThread(a.id)).groupedUnderThreadId ?? null);
+    }).pipe(Effect.provide(layer)),
 );
 
-it.effect("does not fail an update that leaves an old bad group as it was", () =>
+it.effect("does not reject an update that leaves an old bad group as it was", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
     const sql = yield* SqlClient.SqlClient;
@@ -424,12 +438,91 @@ it.effect("does not fail an update that leaves an old bad group as it was", () =
     `;
     const stale = yield* projections.getThread(a.id);
     assert.equal(stale.groupedUnderThreadId, ThreadId.make("target"));
-    const renamed = yield* sink.commitCommand(
-      regroupCommand("thread.metadata.update", { ...stale, title: "Renamed" }, now),
-    );
+    const renamed = yield* sink.commitCommand(regroupCommand({ ...stale, title: "Renamed" }, now));
     assert.isTrue(renamed.committed);
     const after = yield* projections.getThread(a.id);
     assert.equal(after.title, "Renamed");
     assert.isNull(after.groupedUnderThreadId ?? null);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("releases the threads grouped under a thread when it is deleted", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const later = DateTime.add(now, { minutes: 5 });
+    const group = makeThread("group", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", group, now),
+        threadEvent("thread.created", makeThread("first", "project-a", now, "group"), now),
+        threadEvent("thread.created", makeThread("second", "project-a", now, "first"), now),
+      ],
+    });
+
+    const deleted = yield* sink.write({
+      events: [
+        {
+          id: EventId.make("group-deleted"),
+          type: "thread.deleted",
+          threadId: group.id,
+          occurredAt: later,
+          payload: { ...group, deletedAt: later, updatedAt: later },
+        },
+      ],
+    });
+    assert.deepEqual(
+      deleted.map((stored) => stored.event.threadId),
+      [ThreadId.make("group"), ThreadId.make("first")],
+    );
+    const first = yield* projections.getThread(ThreadId.make("first"));
+    assert.isNull(first.groupedUnderThreadId ?? null);
+    assert.isTrue(DateTime.Equivalence(first.updatedAt, now));
+    // A chain below the released thread stays as it was.
+    assert.equal(
+      (yield* projections.getThread(ThreadId.make("second"))).groupedUnderThreadId,
+      ThreadId.make("first"),
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("writes a thread ungrouped when its group is missing or deleted", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const gone = makeThread("gone", "project-a", now);
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", gone, now),
+        {
+          id: EventId.make("gone-deleted"),
+          type: "thread.deleted",
+          threadId: gone.id,
+          occurredAt: now,
+          payload: { ...gone, deletedAt: now },
+        },
+      ],
+    });
+    yield* sink.write({
+      events: [
+        threadEvent("thread.created", makeThread("under-gone", "project-a", now, "gone"), now),
+        threadEvent("thread.created", makeThread("orphan", "project-a", now, "never-existed"), now),
+        threadEvent("thread.created", makeThread("itself", "project-a", now, "itself"), now),
+      ],
+    });
+    for (const id of ["under-gone", "orphan", "itself"]) {
+      assert.isNull((yield* projections.getThread(ThreadId.make(id))).groupedUnderThreadId ?? null);
+    }
+
+    const refused = yield* sink.commitCommand(
+      regroupCommand(makeThread("orphan", "project-a", now, "gone"), now, { requested: true }),
+    );
+    assert.equal(refused.receipt.status, "rejected");
+    assert.equal(
+      refused.receipt.error,
+      "Thread gone does not exist, so nothing can group under it.",
+    );
   }).pipe(Effect.provide(layer)),
 );

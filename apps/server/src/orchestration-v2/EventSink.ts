@@ -39,7 +39,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { makeThreadGroupInvariant } from "./ThreadGroupInvariant.ts";
+import { makeThreadGroupInvariant, type RequestedThreadGroup } from "./ThreadGroupInvariant.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -217,11 +217,15 @@ export interface EventSinkV2Shape {
     };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    /** The group the command names on purpose: the command is rejected if the write cannot keep it. */
+    readonly requestedGroup?: RequestedThreadGroup;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
       readonly committed: boolean;
+      /** The receipt was already there; this call stored nothing. */
+      readonly replayed: boolean;
       readonly cancelledEffectCount: number;
     },
     EventSinkV2Error
@@ -404,10 +408,7 @@ const layerBase: Layer.Layer<
       ids.allocate.event({ threadId }),
     );
 
-    const normalizeEvents = (
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
-      options?: { readonly refuseGroupOf?: ThreadId },
-    ) => {
+    const normalizeTurnItems = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -427,8 +428,14 @@ const layerBase: Layer.Layer<
                 .pipe(Effect.map((payload) => ({ ...event, payload })))
             : Effect.succeed(event),
         { concurrency: 1 },
-      ).pipe(Effect.flatMap((normalized) => threadGroups.enforce(normalized, options)));
+      );
     };
+
+    // Groups are fixed first: a refused write must not allocate turn item positions.
+    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+      threadGroups
+        .write(events)
+        .pipe(Effect.flatMap((grouped) => normalizeTurnItems(grouped.events)));
 
     // The enclosing write or commit span already traces this projection bookkeeping.
     const recordProjectedSequence = Effect.fnUntraced(function* (sequence: number) {
@@ -809,8 +816,34 @@ const layerBase: Layer.Layer<
           });
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            return {
+              ...existing,
+              committed: false as const,
+              replayed: true,
+              cancelledEffectIds: [],
+            };
           }
+
+          // Rejected inside the transaction: the receipt keeps the reason, nothing else is stored.
+          const reject = Effect.fnUntraced(function* (error: string) {
+            const receipt: CommandReceiptStore.CommandReceiptV2 = {
+              commandId: input.commandId,
+              threadId: input.threadId,
+              commandType: input.commandType,
+              acceptedAt: input.acceptedAt,
+              resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+              status: "rejected",
+              error,
+            };
+            yield* commandReceipts.upsert(receipt);
+            return {
+              receipt,
+              storedEvents: [],
+              committed: false as const,
+              replayed: false,
+              cancelledEffectIds: [],
+            };
+          });
 
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
@@ -824,36 +857,20 @@ const layerBase: Layer.Layer<
                 WHERE thread_id = ${sourceId} AND deleted_at IS NULL
               `;
               if (source.length === 0) {
-                const receipt: CommandReceiptStore.CommandReceiptV2 = {
-                  commandId: input.commandId,
-                  threadId: input.threadId,
-                  commandType: input.commandType,
-                  acceptedAt: input.acceptedAt,
-                  resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
-                  status: "rejected",
-                  error: "Cannot fork a missing or deleted thread.",
-                };
-                yield* commandReceipts.upsert(receipt);
-                return {
-                  receipt,
-                  storedEvents: [],
-                  committed: false as const,
-                  cancelledEffectIds: [],
-                };
+                return yield* reject("Cannot fork a missing or deleted thread.");
               }
             }
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
-          // These commands name the group they want, so a group the write drops is their failure.
-          const asksForGroup =
-            input.commandType === "thread.create" || input.commandType === "thread.metadata.update";
-          const normalized = yield* normalizeEvents(
+          const grouped = yield* threadGroups.write(
             runId === undefined
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
-            asksForGroup ? { refuseGroupOf: input.threadId } : undefined,
+            input.requestedGroup,
           );
+          if (grouped.refusal !== null) return yield* reject(grouped.refusal);
+          const normalized = yield* normalizeTurnItems(grouped.events);
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
             events: normalized,
@@ -888,7 +905,14 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
                 });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
+          return {
+            receipt,
+            storedEvents,
+            outcomes,
+            committed: true as const,
+            replayed: false,
+            cancelledEffectIds,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
@@ -903,6 +927,7 @@ const layerBase: Layer.Layer<
         receipt: result.receipt,
         storedEvents: result.storedEvents,
         committed: result.committed,
+        replayed: result.replayed,
         cancelledEffectCount: result.cancelledEffectIds.length,
       };
     });

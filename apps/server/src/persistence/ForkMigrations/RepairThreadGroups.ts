@@ -1,8 +1,9 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-// Older builds could group a thread under one that sits in another project, is gone, or closes a
-// loop. Each such row leaves its group; in a loop, the lowest thread id of it leaves.
+// Older builds could group a live thread under one that is in another project, missing, deleted,
+// itself, or in a loop; the event sink now writes such a row ungrouped, and this applies the same
+// rule to the rows already stored. In a loop, the lowest thread id of it leaves its group.
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{
@@ -34,12 +35,18 @@ export default Effect.gen(function* () {
     }
     if (current === threadId) groupOf.delete(threadId);
   }
-  for (const row of rows) {
-    if (row.grouped_under === null || groupOf.has(row.thread_id)) continue;
+  const released = rows.filter((row) => row.grouped_under !== null && !groupOf.has(row.thread_id));
+  for (const row of released) {
     yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.groupedUnderThreadId', json('null'))
       WHERE thread_id = ${row.thread_id}
     `;
   }
+  yield* Effect.logInfo("Repaired thread groups").pipe(
+    Effect.annotateLogs({
+      groupedThreads: rows.filter((row) => row.grouped_under !== null).length,
+      releasedThreads: released.length,
+    }),
+  );
 });

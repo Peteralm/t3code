@@ -3,16 +3,46 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { runMigrations } from "../Migrations.ts";
+import { hasPendingMigrations, migrationManifest, runMigrations } from "./Migrations.ts";
 
 const layer = it.layer(NodeSqliteClient.layer({ filename: ":memory:" }));
 const createdAt = "2026-10-05T08:45:02.809Z";
+const latestUpstreamId = Math.max(...migrationManifest.map(([id]) => id));
 
-layer("099_RepairThreadGroups", (it) => {
+layer("ForkMigrations", (it) => {
+  it.effect("keeps fork migrations out of upstream's ledger, so its next id is never masked", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const upstream = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+        SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
+      `;
+      assert.deepStrictEqual(
+        upstream.map((row) => [row.migration_id, row.name]),
+        migrationManifest.map(([id, name]) => [id, name]),
+      );
+      assert.notInclude(
+        upstream.map((row) => row.name),
+        "RepairThreadGroups",
+      );
+      const fork = yield* sql<{ readonly name: string }>`SELECT name FROM fork_migrations`;
+      assert.deepStrictEqual(
+        fork.map((row) => row.name),
+        ["RepairThreadGroups"],
+      );
+      assert.isFalse(yield* hasPendingMigrations());
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }),
+  );
+});
+
+layer("ForkMigrations RepairThreadGroups", (it) => {
   it.effect("ungroups threads whose group is in another project, missing, deleted or a loop", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 98 });
+      // Every upstream migration, but not the fork's yet.
+      yield* runMigrations({ toMigrationInclusive: latestUpstreamId });
+      assert.isTrue(yield* hasPendingMigrations());
 
       const insertThread = (
         id: string,
@@ -52,7 +82,7 @@ layer("099_RepairThreadGroups", (it) => {
       yield* insertThread("loop-c", "project-a", "loop-b");
       yield* insertThread("under-loop", "project-a", "loop-b");
 
-      yield* runMigrations({ toMigrationInclusive: 99 });
+      yield* runMigrations();
 
       const groups = yield* sql<{
         readonly thread_id: string;
@@ -84,6 +114,15 @@ layer("099_RepairThreadGroups", (it) => {
         FROM orchestration_v2_projection_threads WHERE thread_id = 'elsewhere'
       `;
       assert.strictEqual(kept[0]?.updated_at, createdAt);
+
+      // It runs once: a bad group written later by hand stays until the event sink rewrites it.
+      yield* insertThread("late", "project-b", "top");
+      yield* runMigrations();
+      const late = yield* sql<{ readonly grouped_under: string | null }>`
+        SELECT json_extract(payload_json, '$.groupedUnderThreadId') AS grouped_under
+        FROM orchestration_v2_projection_threads WHERE thread_id = 'late'
+      `;
+      assert.strictEqual(late[0]?.grouped_under, "top");
     }),
   );
 });
