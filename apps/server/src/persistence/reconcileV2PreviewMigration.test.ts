@@ -6,6 +6,7 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { reconciledV2PreviewHistory } from "./reconcileV2PreviewMigration.ts";
 import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
 import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
 import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
@@ -208,6 +209,129 @@ describe("V2 preview upgrade", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreview;
       yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (54, 'UnknownFork')`;
+      const history = yield* sql`SELECT * FROM effect_sql_migrations ORDER BY migration_id`;
+      assert.ok(Exit.isFailure(yield* Effect.exit(runMigrations())));
+      assert.deepStrictEqual(
+        yield* sql`SELECT * FROM effect_sql_migrations ORDER BY migration_id`,
+        history,
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+});
+
+// What the project pins pre-release left: main's 1..69, then its own 70.
+const seedProjectPinsPreRelease = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* runMigrations({ toMigrationInclusive: 69 });
+  yield* sql`ALTER TABLE projection_projects ADD COLUMN pinned_at TEXT`;
+  yield* sql`ALTER TABLE projection_projects ADD COLUMN pin_order_key TEXT`;
+  yield* sql`ALTER TABLE projection_projects ADD COLUMN archived_at TEXT`;
+  yield* sql`
+    INSERT INTO effect_sql_migrations (migration_id, name) VALUES (70, 'ProjectionProjectsOrganization')
+  `;
+  for (const [id, pinnedAt, archivedAt] of [
+    ["pinned", "2026-10-01T00:00:00.000Z", null],
+    ["archived", null, "2026-10-02T00:00:00.000Z"],
+    ["plain", null, null],
+  ] as const) {
+    yield* sql`
+      INSERT INTO projection_projects (
+        project_id, title, workspace_root, scripts_json, created_at, updated_at,
+        pinned_at, pin_order_key, archived_at
+      ) VALUES (
+        ${id}, ${id}, ${`/work/${id}`}, '[]', '2026-09-01', '2026-09-01',
+        ${pinnedAt}, ${pinnedAt === null ? null : "a0"}, ${archivedAt}
+      )
+    `;
+  }
+});
+
+const schemaOf = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const objects = yield* sql<{
+    readonly type: string;
+    readonly name: string;
+    readonly sql: string;
+  }>`
+    SELECT type, name, sql FROM sqlite_master
+    WHERE sql IS NOT NULL AND type <> 'table' ORDER BY type, name
+  `;
+  const tables = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name
+  `;
+  const columns: Array<string> = [];
+  for (const table of tables) {
+    const info = yield* sql<{
+      readonly name: string;
+      readonly type: string;
+      readonly notnull: number;
+      readonly dflt_value: string | null;
+      readonly pk: number;
+    }>`SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(${table.name})`;
+    for (const column of info) {
+      columns.push(
+        `${table.name}.${column.name} ${column.type} ${column.notnull} ${column.dflt_value} ${column.pk}`,
+      );
+    }
+  }
+  return {
+    columns: columns.toSorted(),
+    objects: objects.map((row) => `${row.type} ${row.name}: ${row.sql.replace(/\s+/g, " ")}`),
+  };
+});
+
+describe("project pins pre-release upgrade", () => {
+  it("drops the pre-release's migration 70 from the history startup checks", () => {
+    const history = migrationManifest
+      .filter(([id]) => id <= 69)
+      .map(([id, name]) => ({ id, name }));
+    const preRelease = [...history, { id: 70, name: "ProjectionProjectsOrganization" }];
+    assert.deepStrictEqual(reconciledV2PreviewHistory(preRelease), history);
+    assert.isNull(reconciledV2PreviewHistory([...preRelease, { id: 71, name: "PeerLinkFence" }]));
+  });
+
+  it.effect("runs main's 70 onward, keeps pins and archives, and ends on main's schema", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedProjectPinsPreRelease;
+
+      const executed = yield* runMigrations();
+      assert.deepStrictEqual(
+        executed,
+        migrationManifest.filter(([id]) => id >= 70).map(([id, name]) => [id, name]),
+      );
+      const ledger = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+        SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
+      `;
+      assert.deepStrictEqual(
+        ledger.map((row) => [row.migration_id, row.name]),
+        migrationManifest.map(([id, name]) => [id, name]),
+      );
+      assert.deepStrictEqual(
+        yield* sql`
+          SELECT project_id, pinned_at, archived_at FROM projection_projects ORDER BY project_id
+        `,
+        [
+          { project_id: "archived", pinned_at: null, archived_at: "2026-10-02T00:00:00.000Z" },
+          { project_id: "pinned", pinned_at: "2026-10-01T00:00:00.000Z", archived_at: null },
+          { project_id: "plain", pinned_at: null, archived_at: null },
+        ],
+      );
+
+      const upgraded = yield* schemaOf;
+      const fresh = yield* runMigrations().pipe(
+        Effect.andThen(schemaOf),
+        Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+      );
+      assert.deepStrictEqual(upgraded, fresh);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("refuses a pre-release history with later migrations without modifying it", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedProjectPinsPreRelease;
+      yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (71, 'Unknown')`;
       const history = yield* sql`SELECT * FROM effect_sql_migrations ORDER BY migration_id`;
       assert.ok(Exit.isFailure(yield* Effect.exit(runMigrations())));
       assert.deepStrictEqual(

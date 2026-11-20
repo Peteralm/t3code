@@ -24,19 +24,37 @@ function v2PreviewId(history: ReadonlyArray<MigrationRow>): number | "invalid" |
   return valid ? legacy.id : "invalid";
 }
 
+// A pre-release of project pins and archives recorded its columns as migration 70; main ships
+// them as 76_ProjectionProjectsPinArchive and gives 70 to PeerLinks. Forgetting the row lets
+// main's 70 onward run, and 76 keeps the pin and archive columns it finds, with their data.
+const PROJECT_PINS_PRE_RELEASE: MigrationRow = { id: 70, name: "ProjectionProjectsOrganization" };
+
+function projectPinsPreRelease(history: ReadonlyArray<MigrationRow>): boolean | "invalid" {
+  const isPreRelease = (row: MigrationRow) =>
+    row.id === PROJECT_PINS_PRE_RELEASE.id && row.name === PROJECT_PINS_PRE_RELEASE.name;
+  if (!history.some(isPreRelease)) return false;
+  // That build ended at 70; anything recorded after it is a history this cannot vouch for.
+  return history.every((row) => row.id <= PROJECT_PINS_PRE_RELEASE.id) ? true : "invalid";
+}
+
 /** The history as startup's preview reconciliation leaves it, or null when startup rejects it. */
 export function reconciledV2PreviewHistory(
   history: ReadonlyArray<MigrationRow>,
 ): ReadonlyArray<MigrationRow> | null {
-  const previewId = v2PreviewId(history);
-  if (previewId === undefined) return history;
+  const projectPins = projectPinsPreRelease(history);
+  if (projectPins === "invalid") return null;
+  const current = projectPins
+    ? history.filter((row) => row.id !== PROJECT_PINS_PRE_RELEASE.id)
+    : history;
+  const previewId = v2PreviewId(current);
+  if (previewId === undefined) return current;
   if (previewId === "invalid") return null;
   return [
-    ...history.filter((row) => row.id < 53),
+    ...current.filter((row) => row.id < 53),
     { id: 53, name: "PullRequestFilesViewed" },
     { id: 54, name: "ProjectionThreadsAutoSettleDisabledAt" },
     { id: 55, name: "OrchestrationV2" },
-    ...(history.some((row) => row.id === 55)
+    ...(current.some((row) => row.id === 55)
       ? [{ id: 56, name: "RemoveRedundantProjectionIndexes" }]
       : []),
   ];
@@ -50,11 +68,34 @@ export const reconcileV2PreviewMigration = Effect.fn("reconcileV2PreviewMigratio
         SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
       `;
       if (tables.length === 0) return [];
-      const history = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+      const recorded = yield* sql<{ readonly migration_id: number; readonly name: string }>`
         SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id >= 53
       `;
+      const history = recorded.map((row) => ({ id: row.migration_id, name: row.name }));
+      const projectPins = projectPinsPreRelease(history);
+      if (projectPins === "invalid") {
+        return yield* new Migrator.MigrationError({
+          kind: "BadState",
+          message: "Cannot upgrade the project pins pre-release with unexpected later migrations.",
+        });
+      }
+      if (projectPins) {
+        // Main has no pin order for projects; pins and archives stay in their columns.
+        const columns = yield* sql<{
+          readonly name: string;
+        }>`PRAGMA table_info(projection_projects)`;
+        if (columns.some((column) => column.name === "pin_order_key")) {
+          yield* sql`ALTER TABLE projection_projects DROP COLUMN pin_order_key`;
+        }
+        yield* sql`
+          DELETE FROM effect_sql_migrations
+          WHERE migration_id = ${PROJECT_PINS_PRE_RELEASE.id}
+            AND name = ${PROJECT_PINS_PRE_RELEASE.name}
+        `;
+      }
+
       const previewId = v2PreviewId(
-        history.map((row) => ({ id: row.migration_id, name: row.name })),
+        projectPins ? history.filter((row) => row.id !== PROJECT_PINS_PRE_RELEASE.id) : history,
       );
       if (previewId === undefined) return [];
       if (previewId === "invalid") {
