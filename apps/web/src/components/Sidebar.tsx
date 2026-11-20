@@ -59,14 +59,10 @@ import {
 import {
   AuthOrchestrationOperateScope,
   type ContextMenuSource,
-  ProjectId,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import {
-  resolveListedAncestorThreadRef,
-  type OlderSettledScope,
-} from "@t3tools/client-runtime/state/threads";
+import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 import {
   countBlockRows,
   layoutThreadGroups,
@@ -194,7 +190,9 @@ import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
   groupSidebarThreadsByProject,
+  olderSettledScopes,
   sidebarFolderExpansionKeys,
+  sidebarProjectRefKeys,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkUnpinContextMenuItem,
   deleteSelectedThreadEntries,
@@ -460,6 +458,8 @@ function useSidebarThreads(input: {
   readonly threads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly archivedProjectKeys: ReadonlySet<string>;
+  // The projects the Settled shelf reads and counts older threads of; null reads every project.
+  readonly shelfProjectKeys: ReadonlySet<string> | null;
   readonly routeRowThreadKey: string | null;
   // Set in boring mode: the project groups to fold active threads into, in order.
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
@@ -475,6 +475,7 @@ function useSidebarThreads(input: {
     threads,
     delegatedUnderParent,
     archivedProjectKeys,
+    shelfProjectKeys,
     routeRowThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
@@ -583,7 +584,7 @@ function useSidebarThreads(input: {
   // A settled group is listed by the thread that leads it, and every thread in it counts toward
   // the rows the shelf shows, so pages are read until the listed threads fill that count.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
+    scopes: olderSettledScopes([...serverConfigs.keys()], shelfProjectKeys),
     expanded: settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
@@ -898,23 +899,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     visibleThreads: visible,
     snoozeNow: preciseNow,
   };
-}
-
-/** The sidebar's scope per environment: the scoped projects there, or every project. */
-function olderSettledScopes(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-  scopedProjectKeys: ReadonlySet<string> | null,
-): ReadonlyArray<OlderSettledScope> {
-  if (scopedProjectKeys === null) {
-    return environmentIds.map((environmentId) => ({ environmentId, projectIds: null }));
-  }
-  return environmentIds.flatMap((environmentId) => {
-    const prefix = `${environmentId}:`;
-    const projectIds = [...scopedProjectKeys].flatMap((key) =>
-      key.startsWith(prefix) ? [ProjectId.make(key.slice(prefix.length))] : [],
-    );
-    return projectIds.length === 0 ? [] : [{ environmentId, projectIds }];
-  });
 }
 
 function isOptimisticDropReleased(input: {
@@ -1270,12 +1254,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectGroups.filter((project) => project.archived).map((project) => project.projectKey),
   );
   // Archived projects have no folder, and their threads leave every section.
-  const archivedProjectRefKeys = new Set(
-    projectGroups.flatMap((project) =>
-      project.archived
-        ? project.memberProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`)
-        : [],
-    ),
+  const archivedProjectRefKeys = sidebarProjectRefKeys(
+    projectGroups.filter((project) => project.archived),
   );
   const chosenProjectScopeKeys = resolveSidebarProjectScopeKeys({
     groups: projectGroups,
@@ -1546,6 +1526,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threads: listedThreads,
     delegatedUnderParent,
     archivedProjectKeys: archivedProjectRefKeys,
+    // With every project in scope, the Settled shelf asks for the open ones only.
+    shelfProjectKeys:
+      scopedProjectKeys ??
+      (archivedProjectRefKeys.size === 0 ? null : sidebarProjectRefKeys(scopeGroups)),
     routeRowThreadKey,
     folderGroups: boringSidebarEnabled
       ? scopedProjectGroups.length === 0

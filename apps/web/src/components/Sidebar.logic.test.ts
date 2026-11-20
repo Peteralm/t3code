@@ -12,6 +12,8 @@ import {
   filterSidebarV2VisibleThreads,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
+  olderSettledScopes,
+  sidebarProjectRefKeys,
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
@@ -45,7 +47,15 @@ import {
 } from "@t3tools/client-runtime/state/thread-sort";
 import { resolveProjectExpanded } from "../uiStateStore";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import { unloadedOlderSettledCount } from "@t3tools/client-runtime/state/threads";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 
 import {
   DEFAULT_INTERACTION_MODE,
@@ -909,6 +919,81 @@ describe("filterSidebarV2VisibleThreads with archived projects", () => {
           thread.projectId === archivedProjectId && thread.environmentId === localEnvironmentId,
       ),
     ).toBe(false);
+  });
+});
+
+describe("Settled shelf count with an archived project", () => {
+  const archivedProjectId = ProjectId.make("project-archived");
+  const openProjectId = ProjectId.make("project-open");
+  const groups = [
+    {
+      archived: true,
+      memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: archivedProjectId }],
+    },
+    {
+      archived: false,
+      memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: openProjectId }],
+    },
+  ];
+  // The server counts 115 older settled threads in the archived project and 12 in the open one.
+  const olderSettled = () => ({
+    before: "2026-03-01T00:00:00.000Z",
+    beforeMs: Date.parse("2026-03-01T00:00:00.000Z"),
+    counts: new Map([
+      [archivedProjectId, 115],
+      [openProjectId, 12],
+    ]),
+  });
+  // The client holds two older rows of each project.
+  const held = [archivedProjectId, openProjectId].flatMap((projectId) =>
+    [1, 2].map((index) => ({
+      environmentId: localEnvironmentId,
+      projectId,
+      id: ThreadId.make(`${projectId}-${index}`),
+      archivedAt: null,
+      lineage: {
+        rootThreadId: ThreadId.make(`${projectId}-${index}`),
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      source: {
+        id: ThreadId.make(`${projectId}-${index}`),
+        projectId,
+        lineage: {
+          rootThreadId: ThreadId.make(`${projectId}-${index}`),
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+        settledOverride: "settled",
+        settledAt: DateTime.makeUnsafe("2026-02-01T00:00:00.000Z"),
+      } as unknown as OrchestrationV2ThreadShell,
+    })),
+  );
+  const unloaded = (shelfKeys: ReadonlySet<string> | null) =>
+    unloadedOlderSettledCount({
+      olderSettled,
+      scopes: olderSettledScopes([localEnvironmentId], shelfKeys),
+      threads: filterSidebarV2VisibleThreads(
+        held,
+        null,
+        new Set(),
+        sidebarProjectRefKeys(groups.filter((group) => group.archived)),
+      ),
+    });
+
+  it("counts only the rows the shelf can list", () => {
+    const open = sidebarProjectRefKeys(groups.filter((group) => !group.archived));
+    const listedRows = held.filter((thread) => thread.projectId === openProjectId).length;
+
+    // Ten rows are still on the server for the open project, so the header and the rows agree.
+    expect(unloaded(open)).toBe(12 - listedRows);
+    expect(olderSettledScopes([localEnvironmentId], open)).toEqual([
+      { environmentId: localEnvironmentId, projectIds: [openProjectId] },
+    ]);
+  });
+
+  it("would count the archived project's threads when every project is read", () => {
+    expect(unloaded(null)).toBe(115 + 12 - 2);
   });
 });
 
