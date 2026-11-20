@@ -9,6 +9,7 @@ import { AsyncResult } from "effect/reactivity";
 import {
   shouldCreateNewThreadInCurrentProject,
   deleteSelectedThreadEntries,
+  filterSidebarV2VisibleThreads,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
   orderItemsByPreferredIds,
@@ -833,6 +834,81 @@ describe("sortSidebarV2ProjectGroups", () => {
         (project) => project.projectKey,
       ),
     ).toEqual(["logical-newer", "logical-older"]);
+  });
+});
+
+describe("filterSidebarV2VisibleThreads with archived projects", () => {
+  const remoteEnvironmentId = EnvironmentId.make("environment-remote");
+  const archivedProjectId = ProjectId.make("project-archived");
+  const openProjectId = ProjectId.make("project-open");
+  const archivedProjectKeys = new Set([`${localEnvironmentId}:${archivedProjectId}`]);
+  const sections = {
+    active: {},
+    pinned: { pinnedAt: "2026-03-09T10:06:00.000Z" },
+    snoozed: { snoozedUntil: "2099-01-01T00:00:00.000Z", snoozedAt: "2026-03-09T10:06:00.000Z" },
+    settled: { settledOverride: "settled" as const, settledAt: "2026-03-09T10:06:00.000Z" },
+  };
+  const threadsIn = (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    prefix: string,
+  ): Thread[] =>
+    Object.entries(sections).map(([section, fields]) => ({
+      ...makeThread({ id: ThreadId.make(`${prefix}-${section}`), environmentId, projectId }),
+      ...fields,
+    }));
+  const threads = [
+    ...threadsIn(localEnvironmentId, archivedProjectId, "archived"),
+    ...threadsIn(localEnvironmentId, openProjectId, "open"),
+    // The same project id in another environment is another project.
+    ...threadsIn(remoteEnvironmentId, archivedProjectId, "remote"),
+  ];
+  const ids = (list: readonly Thread[]) => list.map((thread) => thread.id);
+
+  it("hides an archived project's threads from every section, and nothing else", () => {
+    const visible = filterSidebarV2VisibleThreads(threads, null, new Set(), archivedProjectKeys);
+
+    expect(ids(visible)).toEqual([
+      ...ids(threadsIn(localEnvironmentId, openProjectId, "open")),
+      ...ids(threadsIn(remoteEnvironmentId, archivedProjectId, "remote")),
+    ]);
+    expect(ids(visible).filter((id) => id.startsWith("archived-"))).toEqual([]);
+  });
+
+  it("changes nothing without archived projects", () => {
+    expect(filterSidebarV2VisibleThreads(threads, null, new Set())).toHaveLength(threads.length);
+    expect(filterSidebarV2VisibleThreads(threads, null, new Set(), new Set())).toHaveLength(
+      threads.length,
+    );
+  });
+
+  it("leaves an archived project no folder in boring mode, and no row in the flat list", () => {
+    const groups = [
+      {
+        projectKey: "archived",
+        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: archivedProjectId }],
+      },
+      {
+        projectKey: "open",
+        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: openProjectId }],
+      },
+    ];
+    const visible = filterSidebarV2VisibleThreads(threads, null, new Set(), archivedProjectKeys);
+
+    // Boring mode folds the active threads by project, dropping folders with none.
+    const folders = groupSidebarThreadsByProject(
+      groups,
+      visible.filter((thread) => thread.id.endsWith("-active")),
+      () => false,
+    );
+    expect(folders.map((folder) => folder.group.projectKey)).toEqual(["open"]);
+    // The flat list is the visible threads themselves.
+    expect(
+      visible.some(
+        (thread) =>
+          thread.projectId === archivedProjectId && thread.environmentId === localEnvironmentId,
+      ),
+    ).toBe(false);
   });
 });
 

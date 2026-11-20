@@ -688,6 +688,7 @@ export async function deleteSelectedThreadEntries<
 /**
  * `delegatedUnderParent` holds the tasks linked environments run for a thread
  * the sidebar lists, by thread key; they show under that thread, as subagents do.
+ * `archivedProjectKeys` holds `environmentId:projectId` of archived projects, whose threads stay hidden.
  */
 export function filterSidebarV2VisibleThreads<
   T extends Pick<SidebarThreadSummary, "archivedAt" | "environmentId" | "id" | "lineage"> & {
@@ -697,10 +698,12 @@ export function filterSidebarV2VisibleThreads<
   threads: readonly T[],
   scopedProjectKeys: ReadonlySet<string> | null,
   delegatedUnderParent: ReadonlySet<string>,
+  archivedProjectKeys?: ReadonlySet<string>,
 ): T[] {
   return threads.filter(
     (thread) =>
       thread.archivedAt === null &&
+      archivedProjectKeys?.has(`${thread.environmentId}:${thread.projectId}`) !== true &&
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
         thread.lineage,
