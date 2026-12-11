@@ -240,9 +240,21 @@ describe("DesktopClientSettings", () => {
   );
 
   it.effect.each([
-    { name: "carries an old legacy sidebar opt-in to the boring sidebar", saved: `"legacySidebarEnabled": true`, expected: true },
-    { name: "keeps an explicit boring sidebar choice over the old key", saved: `"legacySidebarEnabled": true, "boringSidebarEnabled": false`, expected: false },
-    { name: "leaves the boring sidebar off without the old opt-in", saved: `"legacySidebarEnabled": false`, expected: false },
+    {
+      name: "carries an old legacy sidebar opt-in to the boring sidebar",
+      saved: `"legacySidebarEnabled": true`,
+      expected: true,
+    },
+    {
+      name: "keeps an explicit boring sidebar choice over the old key",
+      saved: `"legacySidebarEnabled": true, "boringSidebarEnabled": false`,
+      expected: false,
+    },
+    {
+      name: "leaves the boring sidebar off without the old opt-in",
+      saved: `"legacySidebarEnabled": false`,
+      expected: false,
+    },
   ])("$name", ({ saved, expected }) =>
     withClientSettings(
       Effect.gen(function* () {

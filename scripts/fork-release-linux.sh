@@ -22,9 +22,9 @@ if [ "$(node -v)" != "v$node_version" ]; then
   exit 1
 fi
 
-vp() { ./node_modules/.bin/vp "$@"; }
-
 npx -y -p vite-plus@1.4.0 vp i
+# The build steps spawn vp themselves.
+export PATH="$repo_root/node_modules/.bin:$PATH"
 node scripts/update-release-package-versions.ts "$version"
 vp run build:desktop:bundle
 node scripts/apply-web-brand-assets.ts production apps/server/dist/client

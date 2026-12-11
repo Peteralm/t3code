@@ -19,10 +19,10 @@ const decodeClientSettingsDocument = Schema.decodeEffect(
 );
 const decodeClientSettingsValue = Schema.decodeUnknownEffect(ClientSettingsSchema);
 /**
- * Builds before upstream #33131 kept the boring sidebar on as `legacySidebarEnabled`;
+ * Older builds kept the boring sidebar on as `legacySidebarEnabled`;
  * that key is no longer read, so carry it over when no explicit choice exists.
  */
-export function carryLegacySidebarSetting(settings: unknown): unknown {
+function carryLegacySidebarSetting(settings: unknown): unknown {
   if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
     return settings;
   }
