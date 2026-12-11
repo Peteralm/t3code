@@ -13,7 +13,14 @@ version="${1:?usage: scripts/fork-release-linux.sh <version> [--publish]}"
 publish="${2:-}"
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+node_version="$(sed -n 's/.*"node": *"\([0-9.]*\)".*/\1/p' package.json | head -1)"
+# The single executable embeds the running node, so it must be engines.node exactly.
+export PATH="$HOME/opt/node-v$node_version-linux-x64/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+if [ "$(node -v)" != "v$node_version" ]; then
+  echo "Need node v$node_version (engines.node) first on PATH, found $(node -v)." >&2
+  echo "Unpack https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz into ~/opt." >&2
+  exit 1
+fi
 
 vp() { ./node_modules/.bin/vp "$@"; }
 
