@@ -18,11 +18,26 @@ const decodeClientSettingsDocument = Schema.decodeEffect(
   fromLenientJson(Schema.Record(Schema.String, Schema.Unknown)),
 );
 const decodeClientSettingsValue = Schema.decodeUnknownEffect(ClientSettingsSchema);
+/**
+ * Builds before upstream #33131 kept the boring sidebar on as `legacySidebarEnabled`;
+ * that key is no longer read, so carry it over when no explicit choice exists.
+ */
+export function carryLegacySidebarSetting(settings: unknown): unknown {
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    return settings;
+  }
+  const record = settings as Record<string, unknown>;
+  if (record.legacySidebarEnabled !== true || Object.hasOwn(record, "boringSidebarEnabled")) {
+    return settings;
+  }
+  return { ...record, boringSidebarEnabled: true };
+}
+
 const decodeClientSettingsJson = Effect.fnUntraced(function* (raw: string) {
   const document = yield* decodeClientSettingsDocument(raw);
   // Select the shape before validation so invalid legacy settings cannot become defaults.
   return yield* decodeClientSettingsValue(
-    Object.hasOwn(document, "settings") ? document.settings : document,
+    carryLegacySidebarSetting(Object.hasOwn(document, "settings") ? document.settings : document),
   );
 });
 const encodeClientSettingsJson = Schema.encodeEffect(ClientSettingsJson);

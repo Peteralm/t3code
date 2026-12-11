@@ -239,6 +239,28 @@ describe("DesktopClientSettings", () => {
     ),
   );
 
+  it.effect.each([
+    { name: "carries an old legacy sidebar opt-in to the boring sidebar", saved: `"legacySidebarEnabled": true`, expected: true },
+    { name: "keeps an explicit boring sidebar choice over the old key", saved: `"legacySidebarEnabled": true, "boringSidebarEnabled": false`, expected: false },
+    { name: "leaves the boring sidebar off without the old opt-in", saved: `"legacySidebarEnabled": false`, expected: false },
+  ])("$name", ({ saved, expected }) =>
+    withClientSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopClientSettings.DesktopClientSettings;
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(environment.clientSettingsPath, `{ ${saved} }\n`);
+
+        const persisted = yield* settings.get;
+        assert.isTrue(Option.isSome(persisted));
+        if (Option.isSome(persisted)) {
+          assert.equal(persisted.value.boringSidebarEnabled, expected);
+        }
+      }),
+    ),
+  );
+
   it.effect("loads legacy wrapped client settings documents", () =>
     withClientSettings(
       Effect.gen(function* () {
