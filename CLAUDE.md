@@ -25,11 +25,19 @@ Windows, from the repo root (or a worktree under `.worktrees\`). Commands that s
   (the explicit `--target` puts the `.exe` where the desktop build looks for it),
   then
   `PATH="$HOME/.cargo/bin:$PATH" T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR=true ./node_modules/.bin/vp run dist:desktop:win`.
-  Reusing the monitor skips the MSVC/Spectre check in the preflight. On 2026-11-19 the payload check
-  then failed with 90 files against `WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80` (upstream constant: 23
-  compile-cache files, 11 `@cursor/sdk`, 13 `@transcribe-cpp`); the test installer was built with that
-  constant raised to 100 locally and reverted with `git checkout`, never committed. The same check
-  will stop the final build too.
+  Reusing the monitor skips the MSVC/Spectre check in the preflight. The fork commits
+  `WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 100`, since its builds carry 90 files against upstream's 80.
+- Fork release (every installer Pedro uses): the version needs a fork suffix, e.g. `0.1.10-pedro.1`,
+  and its Linux CLI archive must be published before the installer is used, because SSH hosts
+  download `t3-<version>-linux-x64.tar.gz` from the `v<version>` release of `Peteralm/t3code`
+  (`CLI_RELEASE_REPOSITORY`). An official archive of the same version lacks the fork's migrations.
+  1. Linux archive, on agents-vps (`ssh dev@100.69.156.78`, clone `~/t3code-fork`, node 26 in `~/opt`,
+     cargo and patchelf for `dev`): `bash scripts/fork-release-linux.sh <version> --publish`
+     (log in `~/t3code-fork-build.log` when started with nohup).
+  2. Windows installer, here: `node scripts/update-release-package-versions.ts <version>`, then the
+     test-installer recipe above. Do not commit the version bump.
+     Clone outside `Documents`: Syncthing ignores folders named `packages` there, so a checkout under
+     `Documents\Projects\t3code` is missing every workspace package.
 - Final installer: first add the Visual Studio component
   `Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre` (Visual Studio Installer, Modify,
   Individual components), then run the plain command above, without the reuse variable.
